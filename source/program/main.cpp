@@ -54,11 +54,17 @@ using FindPaneFn = void* (*)(void* pane, const char* name);
 using GetMaterialFn = void* (*)(void* pic);
 
 // Hook 0: Prevent qlaunch's built-in rtld::Init from scanning our exLaunch rtld
-// module (which would read HOS 23.0 headers and zero our .bss!).
+// (including its split JIT RX sub-ranges!) or any split RX sub-range of main.
+// qlaunch has no external subsdks, so skipping both ranges lets rtld::Init finish
+// cleanly without hitting its 0x0954 infinite hang loop or zeroing our .bss!
 HOOK_DEFINE_INLINE(HookSkipSelfInQlaunchRtld) {
     static void Callback(exl::hook::InlineCtx* ctx) {
-        if (ctx->X[2] == exl::util::GetSelfModuleInfo().m_Total.m_Start) {
-            ctx->W[8] = 0; // make CMP W8, #3 fail -> B.NE 0x0844 skips our rtld cleanly
+        const auto& self   = exl::util::GetSelfModuleInfo().m_Total;
+        const auto& target = exl::util::GetModuleInfo(exl::util::ModuleIndex::Main).m_Total;
+        const uintptr_t addr = static_cast<uintptr_t>(ctx->X[2]);
+        if ((addr >= self.m_Start && addr < self.GetEnd()) ||
+            (addr >= target.m_Start && addr < target.GetEnd())) {
+            ctx->W[8] = 0; // make CMP W8, #3 fail -> B.NE 0x0844 skips this RX chunk
         }
     }
 };
