@@ -211,8 +211,9 @@ static Result FileWrite(Handle file, s64 offset, const void* data, u64 size) {
     u32* tls = TlsIpc();
     std::memset(tls, 0, 0x80);
     tls[0] = 4u | (1u << 20); // 1 SendBuffer (A)
-    tls[1] = 14u; // 4 hdr + 6 data (u32 opt, u32 pad, s64 off, u64 sz) + pad
-    FillSendBuffer(&tls[2], data, static_cast<u32>(size), 0);
+    tls[1] = 14u; // 4 pad + 4 hdr + 6 data (u32 opt, u32 pad, s64 off, u64 sz)
+    // IFile::Write requires HipcBufferMode_NonSecure (flags = 1)!
+    FillSendBuffer(&tls[2], data, static_cast<u32>(size), 1);
     // idx after 1 SendBuffer (3 u32s): 2+3=5 -> align 4 -> 8
     tls[8] = kSfciMagic;
     tls[10] = 1u; // Write
