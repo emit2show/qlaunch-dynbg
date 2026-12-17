@@ -10,6 +10,7 @@ import json
 import os
 import struct
 import sys
+import zipfile
 
 
 def make_dxt1_gradient_dds(w: int = 1280, h: int = 720) -> bytes:
@@ -57,12 +58,11 @@ def make_dxt1_gradient_dds(w: int = 1280, h: int = 720) -> bytes:
 
 def make_info_json() -> bytes:
     info = {
-        "Version": 16,
+        "Version": 17,
         "Author": "emit2show",
         "ThemeName": "CardsNX DynBg",
         "LayoutInfo": "CardsNX vertical 2:3 cards + 4 centered bottom icons (Album, Controllers, Settings, Sleep)",
         "Target": "home",
-        "UseCommonNr": False,
     }
     return json.dumps(info, indent=2).encode("utf-8")
 
@@ -80,7 +80,7 @@ def make_layout_json() -> bytes:
         "TargetName": "ResidentMenu.szs",
         "ID": "cardsnx_dynbg_v1",
         "HideOnlineBtn": True,
-        "TargetFirmware": 20,
+        "TargetFirmware": 2000,
         "Files": [
             {
                 "FileName": "blyt/RdtBase.bflyt",
@@ -133,86 +133,16 @@ def make_layout_json() -> bytes:
     return json.dumps(layout, indent=2).encode("utf-8")
 
 
-def sarc_hash(name: str, mult: int = 0x65) -> int:
-    h = 0
-    for c in name.encode("utf-8"):
-        h = (h * mult + c) & 0xFFFFFFFF
-    return h
-
-
-def pack_sarc(files: dict[str, bytes]) -> bytes:
-    """Pack a little-endian SARC archive (sorted by hash, 4-byte aligned)."""
-    items = sorted(files.items(), key=lambda kv: sarc_hash(kv[0]))
-    sfnt = bytearray()
-    name_offsets = []
-    for name, _ in items:
-        name_offsets.append(len(sfnt))
-        sfnt.extend(name.encode("utf-8") + b"\x00")
-        while len(sfnt) % 4 != 0:
-            sfnt.append(0)
-
-    sfat_len = 12 + len(items) * 16
-    sfnt_len = 8 + len(sfnt)
-    data_off = 20 + sfat_len + sfnt_len
-    # Align data section to 0x100
-    data_off = (data_off + 0xFF) & ~0xFF
-
-    data_blob = bytearray()
-    entries = []
-    for (name, content), noff in zip(items, name_offsets):
-        while len(data_blob) % 0x100 != 0:
-            data_blob.append(0)
-        start = len(data_blob)
-        data_blob.extend(content)
-        end = len(data_blob)
-        entries.append((sarc_hash(name), 0x01000000 | (noff // 4), start, end))
-
-    total_len = data_off + len(data_blob)
-    out = bytearray()
-    # SARC header (20 bytes)
-    out.extend(b"SARC")
-    out.extend(struct.pack("<HHIIHH", 20, 0xFEFF, total_len, data_off, 0x0100, 0))
-    # SFAT header (12 bytes)
-    out.extend(b"SFAT")
-    out.extend(struct.pack("<HHI", 12, len(items), 0x65))
-    for h, attr, st, en in entries:
-        out.extend(struct.pack("<IIII", h, attr, st, en))
-    # SFNT header (8 bytes)
-    out.extend(b"SFNT")
-    out.extend(struct.pack("<HH", 8, 0))
-    out.extend(sfnt)
-    while len(out) < data_off:
-        out.append(0)
-    out.extend(data_blob)
-    return bytes(out)
-
-
-def yaz0_wrap_uncompressed(data: bytes) -> bytes:
-    """Valid Yaz0 stream using literal-only 0xFF groups (fast, zero bugs)."""
-    out = bytearray(b"Yaz0")
-    out.extend(struct.pack(">III", len(data), 0, 0))
-    n = len(data)
-    i = 0
-    while i < n:
-        out.append(0xFF)
-        chunk = data[i:i + 8]
-        out.extend(chunk)
-        i += len(chunk)
-    return bytes(out)
-
-
 def main() -> None:
     out_path = sys.argv[1] if len(sys.argv) > 1 else "Home.nxtheme"
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    sarc = pack_sarc({
-        "info.json": make_info_json(),
-        "layout.json": make_layout_json(),
-        "image.dds": make_dxt1_gradient_dds(1280, 720),
-    })
-    nxtheme = yaz0_wrap_uncompressed(sarc)
-    with open(out_path, "wb") as f:
-        f.write(nxtheme)
-    print(f"Built {out_path} ({len(nxtheme)} bytes)")
+    # NXThemes Installer 3.x (NXThemeVer 17) natively loads standard ZIP .nxtheme files
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("info.json", make_info_json())
+        zf.writestr("layout.json", make_layout_json())
+        zf.writestr("image.dds", make_dxt1_gradient_dds(1280, 720))
+    size = os.path.getsize(out_path)
+    print(f"Built ZIP v17 {out_path} ({size} bytes)")
 
 
 if __name__ == "__main__":

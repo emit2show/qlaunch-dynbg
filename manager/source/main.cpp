@@ -41,7 +41,24 @@ static constexpr int kWinW = 1280;
 static constexpr int kWinH = 720;
 static constexpr const char* kCfgDir    = "sdmc:/config/qlaunch-dynbg";
 static constexpr const char* kKeyPath   = "sdmc:/config/qlaunch-dynbg/sgdb_key.txt";
+static constexpr const char* kLogPath   = "sdmc:/config/qlaunch-dynbg/manager.log";
 static constexpr const char* kRepoSlug  = "emit2show/qlaunch-dynbg";
+
+static void MgrLog(const char* msg) {
+    FILE* f = std::fopen(kLogPath, "a");
+    if (f) {
+        std::fputs(msg, f);
+        std::fputc('\n', f);
+        std::fclose(f);
+    }
+}
+
+static std::string TruncateUtf8(const std::string& s, size_t maxBytes) {
+    if (s.size() <= maxBytes) return s;
+    size_t n = maxBytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return s.substr(0, n) + "...";
+}
 
 struct GameItem {
     u64 tid = 0;
@@ -613,29 +630,91 @@ static void DrawText(SDL_Renderer* r, TTF_Font* font, const std::string& text, i
 }
 
 int main(int, char**) {
-    socketInitializeDefault();
-    nsInitialize();
-    plInitialize(PlServiceType_User);
-    curl_global_init(CURL_GLOBAL_DEFAULT);
-
     std::error_code ec;
     fs::create_directories(kCfgDir, ec);
+    if (FILE* f = std::fopen(kLogPath, "w")) {
+        std::fprintf(f, "[MGR] start build #%d\n", DYNBG_BUILD_NUM);
+        std::fclose(f);
+    }
 
-    SDL_Init(SDL_INIT_VIDEO);
-    TTF_Init();
+    Result rcSock = socketInitializeDefault();
+    Result rcNs   = nsInitialize();
+    Result rcPl   = plInitialize(PlServiceType_User);
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "[MGR] services sock=0x%X ns=0x%X pl=0x%X", rcSock, rcNs, rcPl);
+        MgrLog(buf);
+    }
 
-    SDL_Window* win = SDL_CreateWindow("qlaunch-dynbg", 0, 0, kWinW, kWinH, 0);
-    SDL_Renderer* ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        MgrLog(SDL_GetError());
+        curl_global_cleanup();
+        if (R_SUCCEEDED(rcPl)) plExit();
+        if (R_SUCCEEDED(rcNs)) nsExit();
+        if (R_SUCCEEDED(rcSock)) socketExit();
+        return 1;
+    }
+    MgrLog("[MGR] SDL_Init OK");
+
+    const bool ttfOk = (TTF_Init() == 0);
+    MgrLog(ttfOk ? "[MGR] TTF_Init OK" : "[MGR] TTF_Init FAILED");
+
+    SDL_Window* win = SDL_CreateWindow(
+        "qlaunch-dynbg",
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        kWinW, kWinH,
+        SDL_WINDOW_FULLSCREEN);
+    if (!win) {
+        MgrLog("[MGR] SDL_CreateWindow FAILED");
+        MgrLog(SDL_GetError());
+        if (ttfOk) TTF_Quit();
+        SDL_Quit();
+        curl_global_cleanup();
+        if (R_SUCCEEDED(rcPl)) plExit();
+        if (R_SUCCEEDED(rcNs)) nsExit();
+        if (R_SUCCEEDED(rcSock)) socketExit();
+        return 1;
+    }
+    MgrLog("[MGR] SDL_CreateWindow OK");
+
+    // Software renderer avoids Mesa/EGL/Applet-mode GPU crashes on Switch
+    SDL_Renderer* ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    if (!ren) {
+        MgrLog("[MGR] SDL_RENDERER_SOFTWARE failed, trying default");
+        ren = SDL_CreateRenderer(win, -1, 0);
+    }
+    if (!ren) {
+        MgrLog("[MGR] SDL_CreateRenderer FAILED");
+        MgrLog(SDL_GetError());
+        SDL_DestroyWindow(win);
+        if (ttfOk) TTF_Quit();
+        SDL_Quit();
+        curl_global_cleanup();
+        if (R_SUCCEEDED(rcPl)) plExit();
+        if (R_SUCCEEDED(rcNs)) nsExit();
+        if (R_SUCCEEDED(rcSock)) socketExit();
+        return 1;
+    }
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    MgrLog("[MGR] SDL_CreateRenderer OK");
 
     PlFontData fontData{};
     TTF_Font* fontTitle = nullptr;
     TTF_Font* fontBody  = nullptr;
     TTF_Font* fontSmall = nullptr;
-    if (R_SUCCEEDED(plGetSharedFontByType(&fontData, PlSharedFontType_Standard))) {
-        fontTitle = TTF_OpenFontRW(SDL_RWFromConstMem(fontData.address, fontData.size), 1, 26);
-        fontBody  = TTF_OpenFontRW(SDL_RWFromConstMem(fontData.address, fontData.size), 1, 20);
-        fontSmall = TTF_OpenFontRW(SDL_RWFromConstMem(fontData.address, fontData.size), 1, 16);
+    if (ttfOk && R_SUCCEEDED(rcPl) &&
+        R_SUCCEEDED(plGetSharedFontByType(&fontData, PlSharedFontType_Standard)) &&
+        fontData.address && fontData.size > 0) {
+        if (SDL_RWops* rw = SDL_RWFromConstMem(fontData.address, static_cast<int>(fontData.size)))
+            fontTitle = TTF_OpenFontRW(rw, 1, 26);
+        if (SDL_RWops* rw = SDL_RWFromConstMem(fontData.address, static_cast<int>(fontData.size)))
+            fontBody  = TTF_OpenFontRW(rw, 1, 20);
+        if (SDL_RWops* rw = SDL_RWFromConstMem(fontData.address, static_cast<int>(fontData.size)))
+            fontSmall = TTF_OpenFontRW(rw, 1, 16);
+        MgrLog(fontBody ? "[MGR] SharedFont OK" : "[MGR] SharedFont open failed");
+    } else {
+        MgrLog("[MGR] SharedFont unavailable");
     }
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -643,7 +722,12 @@ int main(int, char**) {
     padInitializeDefault(&pad);
 
     std::string apiKey = LoadApiKey();
-    std::vector<GameItem> games = LoadInstalledGames();
+    std::vector<GameItem> games = R_SUCCEEDED(rcNs) ? LoadInstalledGames() : std::vector<GameItem>{};
+    {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "[MGR] Loaded %zu games, entering main loop", games.size());
+        MgrLog(buf);
+    }
     int sel = 0;
     int scroll = 0;
     constexpr int kVisibleRows = 11;
@@ -715,7 +799,7 @@ int main(int, char**) {
                 FillRect(ren, 34, y, 540, 44, isSel ? kRowSel : kRow);
                 if (isSel) DrawBorder(ren, 34, y, 540, 44, kAccent, 2);
 
-                std::string label = g.name.size() > 34 ? g.name.substr(0, 33) + "..." : g.name;
+                std::string label = TruncateUtf8(g.name, 33);
                 DrawText(ren, fontBody, label, 46, y + 10, kText);
                 if (g.hasBg) {
                     FillRect(ren, 502, y + 10, 62, 24, kGreen);
@@ -930,6 +1014,7 @@ int main(int, char**) {
         }
 
         renderFrame();
+        SDL_Delay(16);
     }
 
     if (previewTex) SDL_DestroyTexture(previewTex);
@@ -939,11 +1024,11 @@ int main(int, char**) {
     if (fontSmall) TTF_CloseFont(fontSmall);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
-    TTF_Quit();
+    if (ttfOk) TTF_Quit();
     SDL_Quit();
     curl_global_cleanup();
-    plExit();
-    nsExit();
-    socketExit();
+    if (R_SUCCEEDED(rcPl)) plExit();
+    if (R_SUCCEEDED(rcNs)) nsExit();
+    if (R_SUCCEEDED(rcSock)) socketExit();
     return 0;
 }

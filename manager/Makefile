@@ -18,13 +18,12 @@ BUILD_NUM   ?= 1
 
 ARCH        := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS      := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) -DDYNBG_BUILD_NUM=$(BUILD_NUM)
-CFLAGS      += $(INCLUDE) -D__SWITCH__ -I$(DEVKITPRO)/libnx/include -I$(PORTLIBS)/include -I$(PORTLIBS)/include/SDL2
-CXXFLAGS    := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++20
+CFLAGS      += $(INCLUDE) -D__SWITCH__ -I$(DEVKITPRO)/libnx/include $(shell $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config --cflags sdl2 SDL2_ttf libcurl jansson libjpeg zlib)
+CXXFLAGS    := $(CFLAGS) -fno-rtti -std=gnu++20
 ASFLAGS     := -g $(ARCH)
 LDFLAGS     := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS        := -lSDL2_ttf -lfreetype -lharfbuzz -lbz2 -lpng -lSDL2 -lEGL -lGLESv2 -lglapi -ldrm_nouveau \
-               -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljansson -ljpeg -lz -lnx -lm
+LIBS        := $(shell $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config --libs SDL2_ttf sdl2 libcurl jansson libjpeg zlib) -lnx -lm
 
 LIBDIRS     := $(PORTLIBS) $(LIBNX)
 
