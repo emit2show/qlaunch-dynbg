@@ -47,7 +47,6 @@ static inline Result CmifParseResult(u32* tls, Handle* outMoveHandle = nullptr, 
     }
     idx += numPtrs * 2;
     idx += (numSend + numRecv + numExch) * 3;
-    // Align to 16 bytes (4 u32s)
     idx = (idx + 3u) & ~3u;
     if (tls[idx] != kSfcoMagic)
         return 0xFE01;
@@ -62,16 +61,13 @@ static Result ConnectSm(Handle* outSm) {
     Result rc = svcConnectToNamedPort(&h, "sm:");
     if (R_FAILED(rc)) return rc;
 
-    // sm: RegisterClient (cmd 0), SendPid, InRaw = u64(0)
-    // Header(2) + Special(1) + Pid(2) = idx 5 -> prePad 3 -> SFCI at tls[8]
     u32* tls = TlsIpc();
     std::memset(tls, 0, 0x80);
-    tls[0] = 4u; // Request
-    tls[1] = (1u << 31) | 10u; // hasSpecial | rawSize(8 + 2 u32s)
+    tls[0] = 4u;
+    tls[1] = (1u << 31) | 10u;
     tls[2] = 1u; // SendPid
     tls[8] = kSfciMagic;
     tls[10] = 0u; // RegisterClient
-    // tls[12..13] = 0
     rc = svcSendSyncRequest(h);
     if (R_SUCCEEDED(rc)) rc = CmifParseResult(tls);
     if (R_FAILED(rc)) {
@@ -86,7 +82,7 @@ static Result SmGetService(Handle sm, const char* name, Handle* outSvc) {
     u32* tls = TlsIpc();
     std::memset(tls, 0, 0x80);
     tls[0] = 4u;
-    tls[1] = 10u; // rawSize (4 header + 2 u64 + 4 pad)
+    tls[1] = 10u;
     tls[4] = kSfciMagic;
     tls[6] = 1u; // GetService
     const u64 enc = EncodeServiceName(name);
@@ -98,7 +94,6 @@ static Result SmGetService(Handle sm, const char* name, Handle* outSvc) {
 }
 
 static Result FspSetCurrentProcess(Handle fsp) {
-    // Header(2) + Special(1) + Pid(2) = idx 5 -> prePad 3 -> SFCI at tls[8]
     u32* tls = TlsIpc();
     std::memset(tls, 0, 0x80);
     tls[0] = 4u;
@@ -132,7 +127,7 @@ static void FillSendStatic(u32* desc, u32 index, const void* ptr, u32 size) {
     desc[1] = static_cast<u32>(addr & 0xFFFFFFFFu);
 }
 
-static void FillSendBuffer(u32* desc, const void* ptr, u32 size, u32 flags = 0) {
+static void FillMapBuffer(u32* desc, const void* ptr, u32 size, u32 flags = 1) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     desc[0] = size;
     desc[1] = static_cast<u32>(addr & 0xFFFFFFFFu);
@@ -147,7 +142,7 @@ static Result FsCreateDirectory(Handle sdfs, const char* path) {
 
     u32* tls = TlsIpc();
     std::memset(tls, 0, 0x80);
-    tls[0] = 4u | (1u << 16); // 1 SendStatic (X)
+    tls[0] = 4u | (1u << 16);
     tls[1] = 8u;
     FillSendStatic(&tls[2], 0, buf, sizeof(buf));
     tls[4] = kSfciMagic;
@@ -163,12 +158,11 @@ static Result FsCreateFile(Handle sdfs, const char* path) {
 
     u32* tls = TlsIpc();
     std::memset(tls, 0, 0x80);
-    tls[0] = 4u | (1u << 16); // 1 SendStatic (X)
-    tls[1] = 12u; // 4 hdr + 4 data (u32 mode, u32 pad, s64 size) + 4 pad
+    tls[0] = 4u | (1u << 16);
+    tls[1] = 12u;
     FillSendStatic(&tls[2], 0, buf, sizeof(buf));
     tls[4] = kSfciMagic;
     tls[6] = 0u; // CreateFile
-    // mode=0, size=0
     Result rc = svcSendSyncRequest(sdfs);
     if (R_FAILED(rc)) return rc;
     return CmifParseResult(tls);
@@ -180,8 +174,8 @@ static Result FsOpenFile(Handle sdfs, const char* path, u32 mode, Handle* outFil
 
     u32* tls = TlsIpc();
     std::memset(tls, 0, 0x80);
-    tls[0] = 4u | (1u << 16); // 1 SendStatic (X)
-    tls[1] = 9u; // 4 pad + 4 hdr + 1 u32 mode
+    tls[0] = 4u | (1u << 16);
+    tls[1] = 9u;
     FillSendStatic(&tls[2], 0, buf, sizeof(buf));
     tls[4] = kSfciMagic;
     tls[6] = 8u; // OpenFile
@@ -207,14 +201,34 @@ static Result FileGetSize(Handle file, s64* outSize) {
     return rc;
 }
 
+static Result FileRead(Handle file, s64 offset, void* dst, u64 size, u64* outBytesRead) {
+    u32* tls = TlsIpc();
+    std::memset(tls, 0, 0x80);
+    tls[0] = 4u | (1u << 24); // 1 RecvBuffer (B)
+    tls[1] = 14u;
+    FillMapBuffer(&tls[2], dst, static_cast<u32>(size), 1); // NonSecure
+    tls[8] = kSfciMagic;
+    tls[10] = 0u; // Read
+    tls[12] = 0u; // ReadOption = 0
+    tls[13] = 0u;
+    std::memcpy(&tls[14], &offset, sizeof(offset));
+    std::memcpy(&tls[16], &size, sizeof(size));
+
+    Result rc = svcSendSyncRequest(file);
+    if (R_FAILED(rc)) return rc;
+    u32* raw = nullptr;
+    rc = CmifParseResult(tls, nullptr, &raw);
+    if (R_SUCCEEDED(rc) && raw && outBytesRead)
+        std::memcpy(outBytesRead, raw, sizeof(u64));
+    return rc;
+}
+
 static Result FileWrite(Handle file, s64 offset, const void* data, u64 size) {
     u32* tls = TlsIpc();
     std::memset(tls, 0, 0x80);
     tls[0] = 4u | (1u << 20); // 1 SendBuffer (A)
-    tls[1] = 14u; // 4 pad + 4 hdr + 6 data (u32 opt, u32 pad, s64 off, u64 sz)
-    // IFile::Write requires HipcBufferMode_NonSecure (flags = 1)!
-    FillSendBuffer(&tls[2], data, static_cast<u32>(size), 1);
-    // idx after 1 SendBuffer (3 u32s): 2+3=5 -> align 4 -> 8
+    tls[1] = 14u;
+    FillMapBuffer(&tls[2], data, static_cast<u32>(size), 1); // NonSecure
     tls[8] = kSfciMagic;
     tls[10] = 1u; // Write
     tls[12] = 1u; // WriteOption_Flush
@@ -281,7 +295,6 @@ static inline void LogLine(const char* fmt, ...) {
 
             constexpr const char* kPath = "/config/qlaunch-dynbg/debug.log";
             Handle file = INVALID_HANDLE;
-            // OpenMode_Write (2) | OpenMode_Append (4) = 6
             if (R_FAILED(detail::FsOpenFile(detail::g_sdfs, kPath, 6, &file))) {
                 detail::FsCreateFile(detail::g_sdfs, kPath);
                 detail::FsOpenFile(detail::g_sdfs, kPath, 6, &file);
@@ -297,6 +310,40 @@ static inline void LogLine(const char* fmt, ...) {
     }
 
     detail::g_lock.clear(std::memory_order_release);
+}
+
+static inline bool ReadFile(const char* path, void* outBuf, size_t maxBytes, size_t* outSize) {
+    if (outSize) *outSize = 0;
+    while (detail::g_lock.test_and_set(std::memory_order_acquire)) {}
+
+    bool ok = false;
+    if (detail::EnsureMounted()) {
+        Handle file = INVALID_HANDLE;
+        // OpenMode_Read = 1
+        if (R_SUCCEEDED(detail::FsOpenFile(detail::g_sdfs, path, 1, &file)) && file != INVALID_HANDLE) {
+            s64 fsz = 0;
+            if (R_SUCCEEDED(detail::FileGetSize(file, &fsz)) && fsz > 0 && static_cast<size_t>(fsz) <= maxBytes) {
+                u8* dst = static_cast<u8*>(outBuf);
+                size_t total = 0;
+                const size_t target = static_cast<size_t>(fsz);
+                ok = true;
+                while (total < target) {
+                    const size_t chunk = (target - total > 0x40000u) ? 0x40000u : (target - total);
+                    u64 got = 0;
+                    if (R_FAILED(detail::FileRead(file, static_cast<s64>(total), dst + total, chunk, &got)) || got == 0) {
+                        ok = false;
+                        break;
+                    }
+                    total += static_cast<size_t>(got);
+                }
+                if (ok && outSize) *outSize = total;
+            }
+            svcCloseHandle(file);
+        }
+    }
+
+    detail::g_lock.clear(std::memory_order_release);
+    return ok;
 }
 
 } // namespace dynbg::sd

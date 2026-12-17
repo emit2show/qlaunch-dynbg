@@ -7,13 +7,9 @@
 #define EXL_DEBUG
 #define EXL_USE_FAKEHEAP
 
-/*
-#define EXL_SUPPORTS_REBOOTPAYLOAD
-*/
-
 namespace exl::setting {
-    /* How large the fake .bss heap will be. */
-    constexpr size_t HeapSize = 0x10000;
+    /* 10 MiB fake .bss heap for stb_image JPEG/PNG decode buffers. */
+    constexpr size_t HeapSize = 0xA00000;
 
     /* How large the JIT area will be for hooks. */
     constexpr size_t JitSize = 0x1000;
@@ -21,7 +17,7 @@ namespace exl::setting {
     /* How large the area will be inline hook pool. */
     constexpr size_t InlinePoolSize = 0x1000;
 
-    /* How large the formatting buffer should be for logging. The buffer will be on the stack. */
+    /* How large the formatting buffer should be for logging. */
     constexpr size_t LogBufferSize = 512;
 
     /* Sanity checks. */

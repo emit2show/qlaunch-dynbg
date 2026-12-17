@@ -1,7 +1,11 @@
 #include "lib.hpp"
 #include "sd_ipc.hpp"
+#include "dxt1.hpp"
+#include "stb_image.h"
 #include <atomic>
+#include <cstdio>
 #include <cstdint>
+#include <cstring>
 
 namespace {
 
@@ -9,42 +13,111 @@ namespace {
 constexpr ptrdiff_t kOffRtldModuleTypeCheck = 0x0000088C; // CMP W8, #3 (X2=meminfo.addr, W8=meminfo.type)
 constexpr ptrdiff_t kOffRdtBaseAfterBuild   = 0x005DB808; // LDR X0, [X19, #0x18] (X19=RdtBase nn::ui2d::Layout*)
 constexpr ptrdiff_t kOffBindIconWithItem    = 0x005E6C78; // MOV X0, X19 (X19=RdtBtnIconGame*, *(u64*)X20=appId)
+constexpr ptrdiff_t kOffPerFrameIconTick    = 0x005E6CC0; // runs on main UI thread every frame
 constexpr ptrdiff_t kOffSeGameIconScroll    = 0x005F23FC; // CMP W1, #12 (W1=focused icon slot 0..11)
 constexpr ptrdiff_t kOffFindPaneByName      = 0x00BE4B70; // nn::ui2d::Pane::FindPaneByName(rootPane, name)
 constexpr ptrdiff_t kOffPictureGetMaterial  = 0x001CDC70; // nn::ui2d::Picture::GetMaterial(pic)
+
+// Verified NVN GOT entries (each holds pointer to the .bss global storing the pfnc_nvn* ptr)
+constexpr ptrdiff_t kGotNvnTextureGetWidth    = 0x0114B418;
+constexpr ptrdiff_t kGotNvnTextureGetHeight   = 0x0114B420;
+constexpr ptrdiff_t kGotNvnTextureGetFormat   = 0x0114B3D0;
+constexpr ptrdiff_t kGotNvnTextureWriteTexels = 0x0114BB38;
+constexpr ptrdiff_t kGotNvnTextureReadTexels  = 0x0114BB48;
+constexpr ptrdiff_t kGotNvnTextureFlushTexels = 0x0114BB58;
+
+struct NVNcopyRegion {
+    int xoffset;
+    int yoffset;
+    int zoffset;
+    int width;
+    int height;
+    int depth;
+};
+
+using FindPaneFn         = void* (*)(void* pane, const char* name);
+using GetMaterialFn      = void* (*)(void* pic);
+using TexInfoGetTexFn    = void* (*)(void* texInfo);
+using NvnTexGetIntFn     = int   (*)(const void* texture);
+using NvnTexWriteFn      = void  (*)(const void* texture, const void* textureView, const NVNcopyRegion* region, const void* data);
+using NvnTexReadFn       = void  (*)(const void* texture, const void* textureView, const NVNcopyRegion* region, void* data);
+using NvnTexFlushFn      = void  (*)(const void* texture, const void* textureView, const NVNcopyRegion* region);
+
+template <typename Fn>
+static inline Fn ResolveNvn(ptrdiff_t gotOffset) {
+    const uintptr_t base = exl::util::modules::GetTargetStart();
+    void** slot = *reinterpret_cast<void***>(base + gotOffset);
+    if (!slot) return nullptr;
+    return reinterpret_cast<Fn>(*slot);
+}
+
+// NVNformat constants
+constexpr int kNvnFmtRgba8     = 0x25;
+constexpr int kNvnFmtRgba8Srgb = 0x2A;
+constexpr int kNvnFmtRgbDxt1   = 0x42;
+constexpr int kNvnFmtRgbaDxt1  = 0x43;
+constexpr int kNvnFmtRgbDxt1S  = 0x47;
+constexpr int kNvnFmtRgbaDxt1S = 0x48;
+
+static inline bool IsDxt1Fmt(int fmt) {
+    return fmt == kNvnFmtRgbDxt1 || fmt == kNvnFmtRgbaDxt1 ||
+           fmt == kNvnFmtRgbDxt1S || fmt == kNvnFmtRgbaDxt1S;
+}
+static inline bool IsRgba8Fmt(int fmt) {
+    return fmt == kNvnFmtRgba8 || fmt == kNvnFmtRgba8Srgb;
+}
+
+// Static buffers in .bss (zero heap fragmentation, bounded memory!)
+constexpr int kMaxW = 1280;
+constexpr int kMaxH = 720;
+constexpr size_t kMaxFileBytes = 1024u * 1024u; // 1 MiB max JPEG/PNG
+constexpr size_t kMaxRgbaBytes = static_cast<size_t>(kMaxW) * kMaxH * 4u;
+
+alignas(64) uint8_t g_fileBuf[kMaxFileBytes];
+alignas(64) uint8_t g_rgbaBuf[kMaxRgbaBytes];
+alignas(64) uint8_t g_uploadBuf[kMaxRgbaBytes];
+alignas(64) uint8_t g_origBgBuf[kMaxRgbaBytes];
+alignas(0x1000) uint8_t g_workerStack[0x10000]; // 64 KiB stack
+
+// Shared state between UI thread and background decode thread
+void* g_bgTex = nullptr;
+int   g_bgW = 0;
+int   g_bgH = 0;
+int   g_bgFmt = 0;
+size_t g_bgByteSize = 0;
+bool  g_hasOrigBg = false;
+bool  g_workerStarted = false;
+
+std::atomic<u64>  g_wantedTid{0};
+std::atomic<bool> g_uploadPending{false};
 
 struct TileEntry {
     uintptr_t tile;
     u64 appId;
 };
-
 constexpr int kMaxTiles = 16;
 TileEntry g_tiles[kMaxTiles]{};
-uintptr_t g_baseTile = 0; // slot 0 tile address (lowest tile addr; stride = 0x9F0)
+uintptr_t g_baseTile = 0;
 std::atomic<s32> g_lastFocusedSlot{-1};
-std::atomic<bool> g_loggedBoot{false};
 
-// Returns true only when this tile's appId is new or changed (avoids per-frame SD spam!)
-bool RecordTileIfChanged(uintptr_t tile, u64 appId) {
-    if (tile == 0 || appId == 0) return false;
+void RecordTile(uintptr_t tile, u64 appId) {
+    if (tile == 0 || appId == 0) return;
     if (g_baseTile == 0 || tile < g_baseTile)
         g_baseTile = tile;
 
     for (int i = 0; i < kMaxTiles; ++i) {
         if (g_tiles[i].tile == tile) {
-            if (g_tiles[i].appId == appId) return false;
             g_tiles[i].appId = appId;
-            return true;
+            return;
         }
     }
     for (int i = 0; i < kMaxTiles; ++i) {
         if (g_tiles[i].tile == 0) {
             g_tiles[i].tile = tile;
             g_tiles[i].appId = appId;
-            return true;
+            return;
         }
     }
-    return false;
 }
 
 u64 LookupSlot(s32 slot) {
@@ -57,8 +130,89 @@ u64 LookupSlot(s32 slot) {
     return 0;
 }
 
-using FindPaneFn = void* (*)(void* pane, const char* name);
-using GetMaterialFn = void* (*)(void* pic);
+bool TryLoadGameImage(u64 tid) {
+    char path[128];
+    const unsigned long long id = static_cast<unsigned long long>(tid);
+
+    const char* patterns[] = {
+        "/config/qlaunch-dynbg/%016llX.jpg",
+        "/config/qlaunch-dynbg/%016llX.png",
+    };
+
+    size_t fileSize = 0;
+    bool loaded = false;
+    for (const char* pat : patterns) {
+        std::snprintf(path, sizeof(path), pat, id);
+        if (dynbg::sd::ReadFile(path, g_fileBuf, kMaxFileBytes, &fileSize) && fileSize > 0) {
+            loaded = true;
+            break;
+        }
+    }
+    if (!loaded) return false;
+
+    int w = 0, h = 0, ch = 0;
+    stbi_uc* pixels = stbi_load_from_memory(g_fileBuf, static_cast<int>(fileSize), &w, &h, &ch, 4);
+    if (!pixels || w <= 0 || h <= 0) {
+        if (pixels) stbi_image_free(pixels);
+        return false;
+    }
+
+    dynbg::img::ScaleCoverRgba(pixels, w, h, g_rgbaBuf, g_bgW, g_bgH);
+    stbi_image_free(pixels);
+
+    if (IsDxt1Fmt(g_bgFmt)) {
+        dynbg::img::EncodeDxt1(g_rgbaBuf, g_bgW, g_bgH, g_uploadBuf);
+    } else {
+        std::memcpy(g_uploadBuf, g_rgbaBuf, g_bgByteSize);
+    }
+    return true;
+}
+
+void WorkerThreadMain(void*) {
+    u64 currentTid = 0;
+    bool showingCustom = false;
+
+    for (;;) {
+        svcSleepThread(16'000'000ULL); // 16 ms poll
+
+        if (!g_bgTex || g_bgW < 64 || g_bgH < 64) continue;
+        if (g_uploadPending.load(std::memory_order_acquire)) continue;
+
+        const u64 wanted = g_wantedTid.load(std::memory_order_acquire);
+        if (wanted == 0 || wanted == currentTid) continue;
+
+        currentTid = wanted;
+        if (TryLoadGameImage(wanted)) {
+            showingCustom = true;
+            g_uploadPending.store(true, std::memory_order_release);
+        } else if (showingCustom && g_hasOrigBg) {
+            std::memcpy(g_uploadBuf, g_origBgBuf, g_bgByteSize);
+            showingCustom = false;
+            g_uploadPending.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void StartWorkerOnce() {
+    if (g_workerStarted) return;
+    g_workerStarted = true;
+    Handle th = INVALID_HANDLE;
+    // qlaunch NPDM permits CPU core 3 only, priorities 28..59 (main UI thread = 40)
+    Result rc = svcCreateThread(
+        &th,
+        reinterpret_cast<void*>(&WorkerThreadMain),
+        nullptr,
+        g_workerStack + sizeof(g_workerStack),
+        48,
+        3
+    );
+    if (R_SUCCEEDED(rc)) {
+        svcStartThread(th);
+        svcCloseHandle(th);
+    } else {
+        dynbg::sd::LogLine("[ERR] svcCreateThread failed rc=0x%X", rc);
+    }
+}
 
 // Hook 0: Skip our exLaunch rtld (and main's RX chunks) inside qlaunch's built-in rtld::Init
 HOOK_DEFINE_INLINE(HookSkipSelfInQlaunchRtld) {
@@ -73,7 +227,7 @@ HOOK_DEFINE_INLINE(HookSkipSelfInQlaunchRtld) {
     }
 };
 
-// Hook 1: RdtBase.bflyt built — inspect L_BgNml / P_Bg_00 and dump TextureInfo layout (read-only)
+// Hook 1: RdtBase.bflyt built — capture P_Bg_00's NVNtexture*, query dimensions/format, backup original wallpaper
 HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
     static void Callback(exl::hook::InlineCtx* ctx) {
         const uintptr_t layout = static_cast<uintptr_t>(ctx->X[19]);
@@ -88,31 +242,49 @@ HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
         void* lBg = findPane(rootPane, "L_BgNml");
         void* bgPane = findPane(rootPane, "P_Bg_00");
         if (!bgPane && lBg) bgPane = findPane(lBg, "P_Bg_00");
-
         void* mat = bgPane ? getMat(bgPane) : nullptr;
         void* texMaps = mat ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mat) + 0x18) : nullptr;
         void* texInfo = texMaps ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(texMaps) + 0x08) : nullptr;
+        if (!texInfo) return;
 
-        if (!g_loggedBoot.exchange(true)) {
-            dynbg::sd::LogLine("[BOOT] qlaunch-dynbg Phase 1b active! base=0x%lX",
-                               static_cast<unsigned long>(base));
-        }
-        dynbg::sd::LogLine("[RDTBASE] layout=0x%lX root=%p L_BgNml=%p P_Bg_00=%p mat=%p texInfo=%p",
-                           static_cast<unsigned long>(layout), rootPane, lBg, bgPane, mat, texInfo);
+        // Call TextureInfo::vtable[7](texInfo) -> nn::gfx::Texture* (= NVNtexture* at offset 0)
+        void** vtbl = *reinterpret_cast<void***>(texInfo);
+        auto getTex = reinterpret_cast<TexInfoGetTexFn>(vtbl[7]);
+        void* nvnTex = getTex ? getTex(texInfo) : nullptr;
+        if (!nvnTex) return;
 
-        if (texInfo) {
-            const u64* q = reinterpret_cast<const u64*>(texInfo);
-            dynbg::sd::LogLine("[TEXINFO] [0]=%016lX [1]=%016lX [2]=%016lX [3]=%016lX",
-                               static_cast<unsigned long>(q[0]), static_cast<unsigned long>(q[1]),
-                               static_cast<unsigned long>(q[2]), static_cast<unsigned long>(q[3]));
-            dynbg::sd::LogLine("[TEXINFO] [4]=%016lX [5]=%016lX [6]=%016lX [7]=%016lX",
-                               static_cast<unsigned long>(q[4]), static_cast<unsigned long>(q[5]),
-                               static_cast<unsigned long>(q[6]), static_cast<unsigned long>(q[7]));
+        auto getW   = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetWidth);
+        auto getH   = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetHeight);
+        auto getFmt = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetFormat);
+        auto readTx = ResolveNvn<NvnTexReadFn>(kGotNvnTextureReadTexels);
+
+        const int w   = getW   ? getW(nvnTex)   : 0;
+        const int h   = getH   ? getH(nvnTex)   : 0;
+        const int fmt = getFmt ? getFmt(nvnTex) : 0;
+
+        dynbg::sd::LogLine("[PHASE2] P_Bg_00 nvnTex=%p %dx%d fmt=0x%X", nvnTex, w, h, fmt);
+
+        if (w >= 64 && w <= kMaxW && h >= 64 && h <= kMaxH && (IsDxt1Fmt(fmt) || IsRgba8Fmt(fmt))) {
+            g_bgW = w;
+            g_bgH = h;
+            g_bgFmt = fmt;
+            g_bgByteSize = IsDxt1Fmt(fmt)
+                ? static_cast<size_t>((w / 4) * (h / 4) * 8)
+                : static_cast<size_t>(w * h * 4);
+            if (readTx && g_bgByteSize <= sizeof(g_origBgBuf)) {
+                const NVNcopyRegion reg{0, 0, 0, w, h, 1};
+                readTx(nvnTex, nullptr, &reg, g_origBgBuf);
+                g_hasOrigBg = true;
+            }
+            g_bgTex = nvnTex;
+            StartWorkerOnce();
+        } else {
+            dynbg::sd::LogLine("[PHASE2] Unsupported bg tex (%dx%d fmt=0x%X) - install 1280x720 bg theme", w, h, fmt);
         }
     }
 };
 
-// Hook 2: Game tile bound to an AppItem — log ONLY when (tile, appId) changes (zero lag!)
+// Hook 2: Game tile bound to an AppItem — record (slot -> tid) and trigger initial bg for slot 0
 HOOK_DEFINE_INLINE(HookBindIconWithItem) {
     static void Callback(exl::hook::InlineCtx* ctx) {
         const uintptr_t tile = static_cast<uintptr_t>(ctx->X[19]);
@@ -120,13 +292,11 @@ HOOK_DEFINE_INLINE(HookBindIconWithItem) {
         if (tile == 0 || item == 0) return;
 
         const u64 appId = *reinterpret_cast<const u64*>(item);
-        if (RecordTileIfChanged(tile, appId)) {
-            const s32 slot = (g_baseTile && tile >= g_baseTile)
-                ? static_cast<s32>((tile - g_baseTile) / 0x9F0u) : -1;
-            dynbg::sd::LogLine("[BIND] slot=%d tile=0x%lX tid=%016lX",
-                               slot,
-                               static_cast<unsigned long>(tile),
-                               static_cast<unsigned long>(appId));
+        RecordTile(tile, appId);
+
+        // At initial boot (before first scroll), request background for slot 0
+        if (g_lastFocusedSlot.load(std::memory_order_relaxed) < 0 && tile == g_baseTile && appId != 0) {
+            g_wantedTid.store(appId, std::memory_order_release);
         }
     }
 };
@@ -138,9 +308,27 @@ HOOK_DEFINE_INLINE(HookFocusScroll) {
         if (slot < 0 || slot >= 12) return;
         if (slot != g_lastFocusedSlot.exchange(slot)) {
             const u64 appId = LookupSlot(slot);
-            dynbg::sd::LogLine("[FOCUS] slot=%d tid=%016lX",
-                               slot, static_cast<unsigned long>(appId));
+            if (appId != 0) {
+                g_wantedTid.store(appId, std::memory_order_release);
+            }
         }
+    }
+};
+
+// Hook 4: Main UI thread per-frame upload (1 atomic load when idle = zero lag!)
+HOOK_DEFINE_INLINE(HookMainThreadUpload) {
+    static void Callback(exl::hook::InlineCtx*) {
+        if (!g_uploadPending.load(std::memory_order_acquire)) return;
+        if (g_bgTex && g_bgW > 0 && g_bgH > 0) {
+            auto writeTx = ResolveNvn<NvnTexWriteFn>(kGotNvnTextureWriteTexels);
+            auto flushTx = ResolveNvn<NvnTexFlushFn>(kGotNvnTextureFlushTexels);
+            if (writeTx) {
+                const NVNcopyRegion reg{0, 0, 0, g_bgW, g_bgH, 1};
+                writeTx(g_bgTex, nullptr, &reg, g_uploadBuf);
+                if (flushTx) flushTx(g_bgTex, nullptr, &reg);
+            }
+        }
+        g_uploadPending.store(false, std::memory_order_release);
     }
 };
 
@@ -153,6 +341,7 @@ extern "C" void exl_main(void* x0, void* x1) {
     HookRdtBaseBuild::InstallAtOffset(kOffRdtBaseAfterBuild);
     HookBindIconWithItem::InstallAtOffset(kOffBindIconWithItem);
     HookFocusScroll::InstallAtOffset(kOffSeGameIconScroll);
+    HookMainThreadUpload::InstallAtOffset(kOffPerFrameIconTick);
 
     exl::hook::CallTargetEntrypoint(x0, x1);
 }
