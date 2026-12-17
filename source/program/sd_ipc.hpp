@@ -312,6 +312,45 @@ static inline void LogLine(const char* fmt, ...) {
     detail::g_lock.clear(std::memory_order_release);
 }
 
+static inline bool StreamFileChunks(const char* path, size_t expectedTotal, size_t chunkBytes,
+                                    void* scratchBuf, void (*onChunk)(size_t offset, const void* data, size_t len, void* user),
+                                    void* user) {
+    while (detail::g_lock.test_and_set(std::memory_order_acquire)) {}
+
+    bool ok = false;
+    Handle sm = INVALID_HANDLE, fsp = INVALID_HANDLE, sdfs = INVALID_HANDLE, file = INVALID_HANDLE;
+    if (R_SUCCEEDED(detail::ConnectSm(&sm))) {
+        Result rc = detail::SmGetService(sm, "fsp-srv", &fsp);
+        svcCloseHandle(sm);
+        if (R_SUCCEEDED(rc) && R_SUCCEEDED(detail::FspSetCurrentProcess(fsp)) &&
+            R_SUCCEEDED(detail::FspOpenSdCard(fsp, &sdfs))) {
+            if (R_SUCCEEDED(detail::FsOpenFile(sdfs, path, 1, &file)) && file != INVALID_HANDLE) {
+                s64 fsz = 0;
+                if (R_SUCCEEDED(detail::FileGetSize(file, &fsz)) && static_cast<size_t>(fsz) == expectedTotal) {
+                    ok = true;
+                    size_t off = 0;
+                    while (off < expectedTotal) {
+                        const size_t want = (expectedTotal - off > chunkBytes) ? chunkBytes : (expectedTotal - off);
+                        u64 got = 0;
+                        if (R_FAILED(detail::FileRead(file, static_cast<s64>(off), scratchBuf, want, &got)) || got != want) {
+                            ok = false;
+                            break;
+                        }
+                        onChunk(off, scratchBuf, want, user);
+                        off += want;
+                    }
+                }
+                svcCloseHandle(file);
+            }
+            if (sdfs != INVALID_HANDLE) svcCloseHandle(sdfs);
+        }
+        if (fsp != INVALID_HANDLE) svcCloseHandle(fsp);
+    }
+
+    detail::g_lock.clear(std::memory_order_release);
+    return ok;
+}
+
 static inline bool ReadFile(const char* path, void* outBuf, size_t maxBytes, size_t* outSize) {
     if (outSize) *outSize = 0;
     while (detail::g_lock.test_and_set(std::memory_order_acquire)) {}

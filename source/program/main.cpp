@@ -1,6 +1,5 @@
 #include "lib.hpp"
 #include "sd_ipc.hpp"
-#include <atomic>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -47,7 +46,6 @@ static inline Fn ResolveNvn(ptrdiff_t gotOffset) {
     return reinterpret_cast<Fn>(*slot);
 }
 
-// NVNformat constants for DXT1 / BC1 (used by NXThemes 1280x720 wallpapers)
 constexpr int kNvnFmtRgbDxt1   = 0x42;
 constexpr int kNvnFmtRgbaDxt1  = 0x43;
 constexpr int kNvnFmtRgbDxt1S  = 0x47;
@@ -58,13 +56,15 @@ static inline bool IsDxt1Fmt(int fmt) {
            fmt == kNvnFmtRgbDxt1S || fmt == kNvnFmtRgbaDxt1S;
 }
 
-// Single minimal buffer (~450 KiB total .bss, ZERO background threads!):
-// 1280x720 DXT1 = (1280/4)*(720/4)*8 = 460,800 bytes
+// Ultra-tiny 25 KiB strip buffer (1280x40 DXT1, 18 strips = 720px):
+// Total plugin .bss is < 32 KiB (leaves 100% of Applet Pool RAM free for swkbd/applets!)
 constexpr int kDxtW = 1280;
 constexpr int kDxtH = 720;
-constexpr size_t kDxt1Bytes = static_cast<size_t>((kDxtW / 4) * (kDxtH / 4) * 8);
+constexpr int kStripH = 40; // divides 720 evenly (18 strips) and multiple of 4
+constexpr size_t kStripBytes = static_cast<size_t>((kDxtW / 4) * (kStripH / 4) * 8); // 25,600 bytes
+constexpr size_t kDxt1TotalBytes = static_cast<size_t>((kDxtW / 4) * (kDxtH / 4) * 8); // 460,800 bytes
 
-alignas(64) uint8_t g_uploadBuf[kDxt1Bytes];
+alignas(64) uint8_t g_stripBuf[kStripBytes];
 
 void* g_bgTex = nullptr;
 int   g_bgW = 0;
@@ -89,29 +89,75 @@ static inline uint16_t PackRgb565(int r, int g, int b) {
     return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | ((b & 0xF8) >> 3));
 }
 
-// Regenerate sleek dark fallback gradient in <0.3 ms (saves 460 KiB of Applet RAM!)
-void FillDefaultGradientDxt1(uint8_t* dst) {
+void UploadDefaultGradientToGpu() {
+    if (!g_bgTex || g_bgW != kDxtW || g_bgH != kDxtH) return;
+    auto writeTx = ResolveNvn<NvnTexWriteFn>(kGotNvnTextureWriteTexels);
+    auto flushTx = ResolveNvn<NvnTexFlushFn>(kGotNvnTextureFlushTexels);
+    if (!writeTx) return;
+
     constexpr int bxCount = kDxtW / 4;
-    constexpr int byCount = kDxtH / 4;
-    size_t off = 0;
-    for (int by = 0; by < byCount; ++by) {
-        const int r = 22 - (11 * by) / (byCount - 1);
-        const int g = 32 - (17 * by) / (byCount - 1);
-        const int b = 56 - (32 * by) / (byCount - 1);
-        uint16_t c0 = PackRgb565(r + 4, g + 4, b + 6);
-        uint16_t c1 = PackRgb565(r, g, b);
-        if (c0 < c1) { uint16_t tmp = c0; c0 = c1; c1 = tmp; }
-        uint8_t blk[8];
-        blk[0] = static_cast<uint8_t>(c0 & 0xFF);
-        blk[1] = static_cast<uint8_t>(c0 >> 8);
-        blk[2] = static_cast<uint8_t>(c1 & 0xFF);
-        blk[3] = static_cast<uint8_t>(c1 >> 8);
-        blk[4] = 0x55; blk[5] = 0x55; blk[6] = 0x55; blk[7] = 0x55;
-        for (int bx = 0; bx < bxCount; ++bx) {
-            std::memcpy(dst + off, blk, 8);
-            off += 8;
+    constexpr int totalBy = kDxtH / 4;
+    constexpr int stripBy = kStripH / 4;
+
+    for (int y = 0; y < kDxtH; y += kStripH) {
+        size_t off = 0;
+        const int baseBy = y / 4;
+        for (int sby = 0; sby < stripBy; ++sby) {
+            const int by = baseBy + sby;
+            const int r = 22 - (11 * by) / (totalBy - 1);
+            const int g = 32 - (17 * by) / (totalBy - 1);
+            const int b = 56 - (32 * by) / (totalBy - 1);
+            uint16_t c0 = PackRgb565(r + 4, g + 4, b + 6);
+            uint16_t c1 = PackRgb565(r, g, b);
+            if (c0 < c1) { uint16_t tmp = c0; c0 = c1; c1 = tmp; }
+            uint8_t blk[8] = {
+                static_cast<uint8_t>(c0 & 0xFF), static_cast<uint8_t>(c0 >> 8),
+                static_cast<uint8_t>(c1 & 0xFF), static_cast<uint8_t>(c1 >> 8),
+                0x55, 0x55, 0x55, 0x55
+            };
+            for (int bx = 0; bx < bxCount; ++bx) {
+                std::memcpy(g_stripBuf + off, blk, 8);
+                off += 8;
+            }
         }
+        const NVNcopyRegion reg{0, y, 0, kDxtW, kStripH, 1};
+        writeTx(g_bgTex, nullptr, &reg, g_stripBuf);
     }
+    if (flushTx) {
+        const NVNcopyRegion full{0, 0, 0, kDxtW, kDxtH, 1};
+        flushTx(g_bgTex, nullptr, &full);
+    }
+}
+
+struct StripUploadCtx {
+    NvnTexWriteFn writeTx;
+};
+
+void OnDxt1Strip(size_t offset, const void* data, size_t, void* user) {
+    auto* c = static_cast<StripUploadCtx*>(user);
+    const int stripIdx = static_cast<int>(offset / kStripBytes);
+    const int y = stripIdx * kStripH;
+    const NVNcopyRegion reg{0, y, 0, kDxtW, kStripH, 1};
+    c->writeTx(g_bgTex, nullptr, &reg, data);
+}
+
+bool TryStreamGameDxt1ToGpu(u64 tid) {
+    if (!g_bgTex || g_bgW != kDxtW || g_bgH != kDxtH) return false;
+    auto writeTx = ResolveNvn<NvnTexWriteFn>(kGotNvnTextureWriteTexels);
+    auto flushTx = ResolveNvn<NvnTexFlushFn>(kGotNvnTextureFlushTexels);
+    if (!writeTx) return false;
+
+    char path[128];
+    std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1",
+                  static_cast<unsigned long long>(tid));
+
+    StripUploadCtx ctx{writeTx};
+    const bool ok = dynbg::sd::StreamFileChunks(path, kDxt1TotalBytes, kStripBytes, g_stripBuf, &OnDxt1Strip, &ctx);
+    if (ok && flushTx) {
+        const NVNcopyRegion full{0, 0, 0, kDxtW, kDxtH, 1};
+        flushTx(g_bgTex, nullptr, &full);
+    }
+    return ok;
 }
 
 void RecordTile(uintptr_t tile, u64 appId) {
@@ -142,24 +188,6 @@ u64 LookupSlot(s32 slot) {
             return g_tiles[i].appId;
     }
     return 0;
-}
-
-bool TryLoadGameDxt1(u64 tid) {
-    char path[128];
-    std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1",
-                  static_cast<unsigned long long>(tid));
-    size_t got = 0;
-    return dynbg::sd::ReadFile(path, g_uploadBuf, kDxt1Bytes, &got) && got == kDxt1Bytes;
-}
-
-void UploadBufferToGpu() {
-    if (!g_bgTex || g_bgW != kDxtW || g_bgH != kDxtH) return;
-    auto writeTx = ResolveNvn<NvnTexWriteFn>(kGotNvnTextureWriteTexels);
-    auto flushTx = ResolveNvn<NvnTexFlushFn>(kGotNvnTextureFlushTexels);
-    if (!writeTx) return;
-    const NVNcopyRegion reg{0, 0, 0, g_bgW, g_bgH, 1};
-    writeTx(g_bgTex, nullptr, &reg, g_uploadBuf);
-    if (flushTx) flushTx(g_bgTex, nullptr, &reg);
 }
 
 // Hook 0: Skip our exLaunch rtld (and main's RX chunks) inside qlaunch's built-in rtld::Init
@@ -208,8 +236,6 @@ HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
         const int h   = getH   ? getH(nvnTex)   : 0;
         const int fmt = getFmt ? getFmt(nvnTex) : 0;
 
-        dynbg::sd::LogLine("[DYNBG] P_Bg_00 nvnTex=%p %dx%d fmt=0x%X (no-thread mode)", nvnTex, w, h, fmt);
-
         if (w == kDxtW && h == kDxtH && IsDxt1Fmt(fmt)) {
             g_bgW = w;
             g_bgH = h;
@@ -220,7 +246,6 @@ HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
             g_debounceFrames = 4;
         } else {
             g_bgTex = nullptr;
-            dynbg::sd::LogLine("[DYNBG] Install themes/CardsNX-DynBg/Home.nxtheme (expected 1280x720 DXT1)");
         }
     }
 };
@@ -252,13 +277,13 @@ HOOK_DEFINE_INLINE(HookFocusScroll) {
             const u64 appId = LookupSlot(slot);
             if (appId != 0 && appId != g_wantedTid) {
                 g_wantedTid = appId;
-                g_debounceFrames = 6; // ~100 ms debounce while rapidly scrolling
+                g_debounceFrames = 6;
             }
         }
     }
 };
 
-// Hook 4: Main UI thread per-frame tick — 100% idle when in games/DBI/swkbd, zero extra threads!
+// Hook 4: Main UI thread per-frame tick — 0 threads, 0 persistent IPC handles, 25 KiB strip streaming
 HOOK_DEFINE_INLINE(HookMainThreadUpload) {
     static void Callback(exl::hook::InlineCtx*) {
         if (!g_bgTex || g_wantedTid == 0 || g_wantedTid == g_loadedTid) return;
@@ -270,13 +295,11 @@ HOOK_DEFINE_INLINE(HookMainThreadUpload) {
         const u64 tid = g_wantedTid;
         g_loadedTid = tid;
 
-        if (TryLoadGameDxt1(tid)) {
+        if (TryStreamGameDxt1ToGpu(tid)) {
             g_showingCustom = true;
-            UploadBufferToGpu();
         } else if (g_showingCustom) {
-            FillDefaultGradientDxt1(g_uploadBuf);
+            UploadDefaultGradientToGpu();
             g_showingCustom = false;
-            UploadBufferToGpu();
         }
     }
 };
