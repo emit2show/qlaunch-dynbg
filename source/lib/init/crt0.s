@@ -18,8 +18,8 @@
 __module_start:
     b entrypoint
     .word __nx_mod0 - __module_start
-
-    .align 4
+    .word __nx_sdk_ver - __module_start
+    .word 0
     .ascii "~~exlaunch uwu~~"
 
 entrypoint:
@@ -93,3 +93,10 @@ __nx_mod0:
     .word  __eh_frame_hdr_start__   - __nx_mod0
     .word  __eh_frame_hdr_end__     - __nx_mod0
     .word  exl_nx_module_runtime    - __nx_mod0
+
+.align 2
+__nx_sdk_ver:
+    .word 23
+    .word 2
+    .word 3
+    .word 0

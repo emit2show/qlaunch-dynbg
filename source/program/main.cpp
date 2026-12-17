@@ -6,6 +6,7 @@
 namespace {
 
 // Verified offsets for qlaunch 23.0.0-4.176 (Build ID 4fb7d6f3b4bd12bd3b1ad37c75c3c2f89173171f)
+constexpr ptrdiff_t kOffRtldModuleTypeCheck   = 0x0000088C; // CMP W8, #3 (X2=meminfo.addr, W8=meminfo.type)
 constexpr ptrdiff_t kOffBindIconAfterGetAppId = 0x005E6CFC; // MOV X0, X21 (X19=tile, *(u64*)X1=appId)
 constexpr ptrdiff_t kOffFocusChange           = 0x005E7660; // LDR W1, [X20, #0x9FC] (X0=ResidentMenu, X20=X0+0x7000)
 constexpr ptrdiff_t kOffRdtBgAfterBuild       = 0x00628874; // MOV X0, X20 (*(void**)X21=Layout*)
@@ -51,6 +52,16 @@ u64 LookupTile(uintptr_t tile) {
 
 using FindPaneFn = void* (*)(void* pane, const char* name);
 using GetMaterialFn = void* (*)(void* pic);
+
+// Hook 0: Prevent qlaunch's built-in rtld::Init from scanning our exLaunch rtld
+// module (which would read HOS 23.0 headers and zero our .bss!).
+HOOK_DEFINE_INLINE(HookSkipSelfInQlaunchRtld) {
+    static void Callback(exl::hook::InlineCtx* ctx) {
+        if (ctx->X[2] == exl::util::GetSelfModuleInfo().m_Total.m_Start) {
+            ctx->W[8] = 0; // make CMP W8, #3 fail -> B.NE 0x0844 skips our rtld cleanly
+        }
+    }
+};
 
 // Hook 1: ResidentMenu binds an ApplicationId to an RdtBtnIconGame tile
 HOOK_DEFINE_INLINE(HookBindIcon) {
@@ -127,6 +138,7 @@ HOOK_DEFINE_INLINE(HookRdtBgBuild) {
 extern "C" void exl_main(void* x0, void* x1) {
     exl::hook::Initialize();
 
+    HookSkipSelfInQlaunchRtld::InstallAtOffset(kOffRtldModuleTypeCheck);
     HookBindIcon::InstallAtOffset(kOffBindIconAfterGetAppId);
     HookFocusChange::InstallAtOffset(kOffFocusChange);
     HookRdtBgBuild::InstallAtOffset(kOffRdtBgAfterBuild);
