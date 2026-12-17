@@ -4,7 +4,7 @@
 #include <curl/curl.h>
 #include <jansson.h>
 #include <jpeglib.h>
-#include <minizip/unzip.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <cctype>
@@ -424,62 +424,87 @@ static std::vector<HeroCandidate> SearchSgdbHeroes(const std::string& apiKey, co
     return heroes;
 }
 
+static uint16_t Rd16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+static uint32_t Rd32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+}
+
 static bool ExtractZipToSdmc(const std::string& zipPath, int& extractedCount) {
     extractedCount = 0;
-    unzFile uf = unzOpen(zipPath.c_str());
-    if (!uf) return false;
+    std::ifstream in(zipPath, std::ios::binary);
+    if (!in) return false;
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    if (data.size() < 22) return false;
 
-    bool ok = true;
-    if (unzGoToFirstFile(uf) == UNZ_OK) {
-        std::vector<char> buf(65536);
-        do {
-            char name[256]{};
-            unz_file_info info{};
-            if (unzGetCurrentFileInfo(uf, &info, name, sizeof(name) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
-                ok = false;
-                break;
-            }
-            std::string rel = name;
-            if (rel.empty() || rel.back() == '/' || rel.find("..") != std::string::npos)
-                continue;
-
-            std::string dst = "sdmc:/" + rel;
-            std::error_code ec;
-            fs::create_directories(fs::path(dst).parent_path(), ec);
-
-            if (unzOpenCurrentFile(uf) != UNZ_OK) {
-                ok = false;
-                break;
-            }
-
-            // Write via .tmp then rename so updating our own running .nro is safe!
-            std::string tmp = dst + ".tmp";
-            FILE* out = std::fopen(tmp.c_str(), "wb");
-            if (!out) {
-                unzCloseCurrentFile(uf);
-                ok = false;
-                break;
-            }
-            int readBytes = 0;
-            while ((readBytes = unzReadCurrentFile(uf, buf.data(), static_cast<unsigned>(buf.size()))) > 0) {
-                std::fwrite(buf.data(), 1, static_cast<size_t>(readBytes), out);
-            }
-            std::fclose(out);
-            unzCloseCurrentFile(uf);
-
-            if (readBytes < 0) {
-                fs::remove(tmp, ec);
-                ok = false;
-                break;
-            }
-            fs::remove(dst, ec);
-            fs::rename(tmp, dst, ec);
-            if (!ec) ++extractedCount;
-        } while (unzGoToNextFile(uf) == UNZ_OK);
+    // Locate End of Central Directory (0x06054B50)
+    size_t eocd = std::string::npos;
+    const size_t minOff = data.size() > 65557 ? data.size() - 65557 : 0;
+    for (size_t i = data.size() - 22; ; --i) {
+        if (Rd32(&data[i]) == 0x06054B50u) { eocd = i; break; }
+        if (i == minOff) break;
     }
+    if (eocd == std::string::npos) return false;
 
-    unzClose(uf);
-    return ok && extractedCount > 0;
+    const uint16_t totalEntries = Rd16(&data[eocd + 10]);
+    const uint32_t cdOff = Rd32(&data[eocd + 16]);
+    size_t pos = cdOff;
+
+    for (uint16_t i = 0; i < totalEntries && pos + 46 <= data.size(); ++i) {
+        if (Rd32(&data[pos]) != 0x02014B50u) break;
+        const uint16_t method   = Rd16(&data[pos + 10]);
+        const uint32_t compSize = Rd32(&data[pos + 20]);
+        const uint32_t uncompSz = Rd32(&data[pos + 24]);
+        const uint16_t nameLen  = Rd16(&data[pos + 28]);
+        const uint16_t extraLen = Rd16(&data[pos + 30]);
+        const uint16_t commLen  = Rd16(&data[pos + 32]);
+        const uint32_t locOff   = Rd32(&data[pos + 42]);
+
+        if (pos + 46 + nameLen > data.size()) break;
+        std::string rel(reinterpret_cast<const char*>(&data[pos + 46]), nameLen);
+        pos += 46 + nameLen + extraLen + commLen;
+
+        if (rel.empty() || rel.back() == '/' || rel.find("..") != std::string::npos) continue;
+        if (locOff + 30 > data.size() || Rd32(&data[locOff]) != 0x04034B50u) return false;
+
+        const uint16_t locNameLen  = Rd16(&data[locOff + 26]);
+        const uint16_t locExtraLen = Rd16(&data[locOff + 28]);
+        const size_t payloadOff = static_cast<size_t>(locOff) + 30 + locNameLen + locExtraLen;
+        if (payloadOff + compSize > data.size()) return false;
+
+        std::vector<uint8_t> outBytes;
+        if (method == 0) {
+            outBytes.assign(data.begin() + payloadOff, data.begin() + payloadOff + compSize);
+        } else if (method == 8) {
+            outBytes.resize(uncompSz);
+            z_stream zs{};
+            zs.next_in = &data[payloadOff];
+            zs.avail_in = compSize;
+            zs.next_out = outBytes.data();
+            zs.avail_out = uncompSz;
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+            int zrc = inflate(&zs, Z_FINISH);
+            inflateEnd(&zs);
+            if (zrc != Z_STREAM_END) return false;
+        } else {
+            continue;
+        }
+
+        std::string dst = "sdmc:/" + rel;
+        std::string tmp = dst + ".tmp";
+        std::error_code ec;
+        fs::create_directories(fs::path(dst).parent_path(), ec);
+        FILE* out = std::fopen(tmp.c_str(), "wb");
+        if (!out) return false;
+        if (!outBytes.empty()) std::fwrite(outBytes.data(), 1, outBytes.size(), out);
+        std::fclose(out);
+        fs::remove(dst, ec);
+        fs::rename(tmp, dst, ec);
+        if (!ec) ++extractedCount;
+    }
+    return extractedCount > 0;
 }
 
 static std::string RunGitHubAutoUpdate() {

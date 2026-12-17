@@ -18,13 +18,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Switch portlibs for Manager NRO
-        run: |
-          dkp-pacman -Syu --noconfirm --needed \
-            switch-sdl2 switch-sdl2_ttf switch-freetype switch-harfbuzz \
-            switch-bzip2 switch-libpng switch-curl switch-mbedtls \
-            switch-jansson switch-libjpeg-turbo switch-minizip switch-zlib
-
       - name: Build exLaunch rtld + main.npdm
         run: |
           make -j$(nproc)
