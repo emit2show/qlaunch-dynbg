@@ -18,7 +18,7 @@ BUILD_NUM   ?= 1
 
 ARCH        := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS      := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) -DDYNBG_BUILD_NUM=$(BUILD_NUM)
-CFLAGS      += $(INCLUDE) -D__SWITCH__ -I$(PORTLIBS)/include -I$(PORTLIBS)/include/SDL2
+CFLAGS      += $(INCLUDE) -D__SWITCH__ -I$(DEVKITPRO)/libnx/include -I$(PORTLIBS)/include -I$(PORTLIBS)/include/SDL2
 CXXFLAGS    := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++20
 ASFLAGS     := -g $(ARCH)
 LDFLAGS     := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)

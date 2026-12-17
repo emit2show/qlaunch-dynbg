@@ -26,6 +26,10 @@ jobs:
         run: |
           make -C manager BUILD_NUM=${{ github.run_number }} -j$(nproc)
 
+      - name: Build CardsNX DynBg Home.nxtheme
+        run: |
+          python3 theme/build_nxtheme.py dist/themes/CardsNX-DynBg/Home.nxtheme
+
       - name: Package SD card zip
         run: |
           mkdir -p dist/atmosphere/contents/0100000000001000/exefs
@@ -43,6 +47,7 @@ jobs:
           path: |
             qlaunch-dynbg.zip
             manager/qlaunch-dynbg.nro
+            dist/themes/CardsNX-DynBg/Home.nxtheme
 
       - name: Publish latest release
         uses: softprops/action-gh-release@v2
@@ -52,4 +57,5 @@ jobs:
           files: |
             qlaunch-dynbg.zip
             manager/qlaunch-dynbg.nro
+            dist/themes/CardsNX-DynBg/Home.nxtheme
           make_latest: true
