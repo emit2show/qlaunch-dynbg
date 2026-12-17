@@ -46,10 +46,15 @@ static inline Fn ResolveNvn(ptrdiff_t gotOffset) {
     return reinterpret_cast<Fn>(*slot);
 }
 
-constexpr int kNvnFmtRgbDxt1   = 0x42;
-constexpr int kNvnFmtRgbaDxt1  = 0x43;
-constexpr int kNvnFmtRgbDxt1S  = 0x47;
-constexpr int kNvnFmtRgbaDxt1S = 0x48;
+// NVNformat values for DXT1 / BC1 (from nvn.h):
+//   NVN_FORMAT_RGB_DXT1       = 0x41 (65)  <- used by NXThemes QuickBntx (0x1a01)
+//   NVN_FORMAT_RGBA_DXT1      = 0x42 (66)
+//   NVN_FORMAT_RGB_DXT1_SRGB  = 0x45 (69)
+//   NVN_FORMAT_RGBA_DXT1_SRGB = 0x46 (70)
+constexpr int kNvnFmtRgbDxt1   = 0x41;
+constexpr int kNvnFmtRgbaDxt1  = 0x42;
+constexpr int kNvnFmtRgbDxt1S  = 0x45;
+constexpr int kNvnFmtRgbaDxt1S = 0x46;
 
 static inline bool IsDxt1Fmt(int fmt) {
     return fmt == kNvnFmtRgbDxt1 || fmt == kNvnFmtRgbaDxt1 ||
@@ -203,7 +208,7 @@ HOOK_DEFINE_INLINE(HookSkipSelfInQlaunchRtld) {
     }
 };
 
-// Hook 1: RdtBase.bflyt built — capture P_Bg_00's NVNtexture*, verify 1280x720 DXT1
+// Hook 1: RdtBase.bflyt built — capture NXThemes' "exelixBG" (or fallback "P_Bg_00") 1280x720 DXT1 NVNtexture*
 HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
     static void Callback(exl::hook::InlineCtx* ctx) {
         const uintptr_t layout = static_cast<uintptr_t>(ctx->X[19]);
@@ -216,12 +221,22 @@ HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
         auto getMat   = reinterpret_cast<GetMaterialFn>(base + kOffPictureGetMaterial);
 
         void* lBg = findPane(rootPane, "L_BgNml");
-        void* bgPane = findPane(rootPane, "P_Bg_00");
-        if (!bgPane && lBg) bgPane = findPane(lBg, "P_Bg_00");
+        // NXThemes Installer injects the 1280x720 DXT1 wallpaper into a Picture pane named "exelixBG" inside L_BgNml (BgNml.bflyt)!
+        const char* foundName = "exelixBG";
+        void* bgPane = findPane(rootPane, "exelixBG");
+        if (!bgPane && lBg) bgPane = findPane(lBg, "exelixBG");
+        if (!bgPane) {
+            foundName = "P_Bg_00";
+            bgPane = findPane(rootPane, "P_Bg_00");
+            if (!bgPane && lBg) bgPane = findPane(lBg, "P_Bg_00");
+        }
         void* mat = bgPane ? getMat(bgPane) : nullptr;
         void* texMaps = mat ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mat) + 0x18) : nullptr;
         void* texInfo = texMaps ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(texMaps) + 0x08) : nullptr;
-        if (!texInfo) return;
+        if (!texInfo) {
+            dynbg::sd::LogLine("[DYNBG] pane=%s bgPane=%p mat=%p texInfo=null", foundName, bgPane, mat);
+            return;
+        }
 
         void** vtbl = *reinterpret_cast<void***>(texInfo);
         auto getTex = reinterpret_cast<TexInfoGetTexFn>(vtbl[7]);
@@ -236,7 +251,10 @@ HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
         const int h   = getH   ? getH(nvnTex)   : 0;
         const int fmt = getFmt ? getFmt(nvnTex) : 0;
 
-        if (w == kDxtW && h == kDxtH && IsDxt1Fmt(fmt)) {
+        const bool ok = (w == kDxtW && h == kDxtH && IsDxt1Fmt(fmt));
+        dynbg::sd::LogLine("[DYNBG] pane=%s nvnTex=%p %dx%d fmt=0x%X ok=%d", foundName, nvnTex, w, h, fmt, ok ? 1 : 0);
+
+        if (ok) {
             g_bgW = w;
             g_bgH = h;
             g_bgFmt = fmt;
@@ -295,8 +313,13 @@ HOOK_DEFINE_INLINE(HookMainThreadUpload) {
         const u64 tid = g_wantedTid;
         g_loadedTid = tid;
 
+        static bool s_loggedFirstSwap = false;
         if (TryStreamGameDxt1ToGpu(tid)) {
             g_showingCustom = true;
+            if (!s_loggedFirstSwap) {
+                s_loggedFirstSwap = true;
+                dynbg::sd::LogLine("[DYNBG] FIRST SWAP OK tid=%016llX", static_cast<unsigned long long>(tid));
+            }
         } else if (g_showingCustom) {
             UploadDefaultGradientToGpu();
             g_showingCustom = false;

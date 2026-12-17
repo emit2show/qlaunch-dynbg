@@ -1057,9 +1057,11 @@ int main(int, char**) {
             if (down & HidNpadButton_Y) {
                 std::string entered;
                 if (ShowKeyboard("Chave API SteamGridDB", apiKey, entered, 128)) {
+                    while (!entered.empty() && std::isspace(static_cast<unsigned char>(entered.front()))) entered.erase(entered.begin());
+                    while (!entered.empty() && std::isspace(static_cast<unsigned char>(entered.back()))) entered.pop_back();
                     apiKey = entered;
                     SaveApiKey(apiKey);
-                    statusMsg = "Chave SteamGridDB guardada com sucesso!";
+                    statusMsg = "Chave SteamGridDB guardada (" + std::to_string(apiKey.size()) + " chars)!";
                 }
             }
 

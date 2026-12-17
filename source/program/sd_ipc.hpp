@@ -281,31 +281,41 @@ static bool EnsureMounted() {
 static inline void LogLine(const char* fmt, ...) {
     while (detail::g_lock.test_and_set(std::memory_order_acquire)) {}
 
-    if (detail::EnsureMounted()) {
-        alignas(16) char line[256];
-        va_list ap;
-        va_start(ap, fmt);
-        int len = std::vsnprintf(line, sizeof(line) - 2, fmt, ap);
-        va_end(ap);
-        if (len > 0) {
-            if (len > static_cast<int>(sizeof(line) - 2))
-                len = static_cast<int>(sizeof(line) - 2);
-            line[len++] = '\n';
-            line[len] = '\0';
+    alignas(16) char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int len = std::vsnprintf(line, sizeof(line) - 2, fmt, ap);
+    va_end(ap);
+    if (len > 0) {
+        if (len > static_cast<int>(sizeof(line) - 2))
+            len = static_cast<int>(sizeof(line) - 2);
+        line[len++] = '\n';
+        line[len] = '\0';
 
-            constexpr const char* kPath = "/config/qlaunch-dynbg/debug.log";
-            Handle file = INVALID_HANDLE;
-            if (R_FAILED(detail::FsOpenFile(detail::g_sdfs, kPath, 6, &file))) {
-                detail::FsCreateFile(detail::g_sdfs, kPath);
-                detail::FsOpenFile(detail::g_sdfs, kPath, 6, &file);
-            }
-            if (file != INVALID_HANDLE) {
-                s64 off = 0;
-                if (R_SUCCEEDED(detail::FileGetSize(file, &off))) {
-                    detail::FileWrite(file, off, line, static_cast<u64>(len));
+        Handle sm = INVALID_HANDLE, fsp = INVALID_HANDLE, sdfs = INVALID_HANDLE;
+        if (R_SUCCEEDED(detail::ConnectSm(&sm))) {
+            Result rc = detail::SmGetService(sm, "fsp-srv", &fsp);
+            svcCloseHandle(sm);
+            if (R_SUCCEEDED(rc) && R_SUCCEEDED(detail::FspSetCurrentProcess(fsp)) &&
+                R_SUCCEEDED(detail::FspOpenSdCard(fsp, &sdfs))) {
+                detail::FsCreateDirectory(sdfs, "/config");
+                detail::FsCreateDirectory(sdfs, "/config/qlaunch-dynbg");
+                constexpr const char* kPath = "/config/qlaunch-dynbg/debug.log";
+                Handle file = INVALID_HANDLE;
+                if (R_FAILED(detail::FsOpenFile(sdfs, kPath, 6, &file))) {
+                    detail::FsCreateFile(sdfs, kPath);
+                    detail::FsOpenFile(sdfs, kPath, 6, &file);
                 }
-                svcCloseHandle(file);
+                if (file != INVALID_HANDLE) {
+                    s64 off = 0;
+                    if (R_SUCCEEDED(detail::FileGetSize(file, &off))) {
+                        detail::FileWrite(file, off, line, static_cast<u64>(len));
+                    }
+                    svcCloseHandle(file);
+                }
+                svcCloseHandle(sdfs);
             }
+            if (fsp != INVALID_HANDLE) svcCloseHandle(fsp);
         }
     }
 
