@@ -5,46 +5,53 @@
 
 namespace {
 
-// Verified offsets for qlaunch 23.0.0-4.176 (Build ID 4fb7d6f3b4bd12bd3b1ad37c75c3c2f89173171f)
-constexpr ptrdiff_t kOffRtldModuleTypeCheck   = 0x0000088C; // CMP W8, #3 (X2=meminfo.addr, W8=meminfo.type)
-constexpr ptrdiff_t kOffBindIconAfterGetAppId = 0x005E6CFC; // MOV X0, X21 (X19=tile, *(u64*)X1=appId)
-constexpr ptrdiff_t kOffFocusChange           = 0x005E7660; // LDR W1, [X20, #0x9FC] (X0=ResidentMenu, X20=X0+0x7000)
-constexpr ptrdiff_t kOffRdtBgAfterBuild       = 0x00628874; // MOV X0, X20 (*(void**)X21=Layout*)
-constexpr ptrdiff_t kOffFindPaneByName        = 0x00BE4B70; // nn::ui2d::Pane::FindPaneByName(rootPane, name)
-constexpr ptrdiff_t kOffPictureGetMaterial    = 0x001CDC70; // nn::ui2d::Picture::GetMaterial(pic)
+// Verified offsets for qlaunch 23.0.0-4.176 / 23.0.1 (Build ID 4fb7d6f3b4bd12bd3b1ad37c75c3c2f89173171f)
+constexpr ptrdiff_t kOffRtldModuleTypeCheck = 0x0000088C; // CMP W8, #3 (X2=meminfo.addr, W8=meminfo.type)
+constexpr ptrdiff_t kOffRdtBaseAfterBuild   = 0x005DB808; // LDR X0, [X19, #0x18] (X19=RdtBase nn::ui2d::Layout*)
+constexpr ptrdiff_t kOffBindIconWithItem    = 0x005E6C78; // MOV X0, X19 (X19=RdtBtnIconGame*, *(u64*)X20=appId)
+constexpr ptrdiff_t kOffSeGameIconScroll    = 0x005F23FC; // CMP W1, #12 (W1=focused icon slot 0..11)
+constexpr ptrdiff_t kOffFindPaneByName      = 0x00BE4B70; // nn::ui2d::Pane::FindPaneByName(rootPane, name)
+constexpr ptrdiff_t kOffPictureGetMaterial  = 0x001CDC70; // nn::ui2d::Picture::GetMaterial(pic)
 
 struct TileEntry {
     uintptr_t tile;
     u64 appId;
 };
 
-constexpr int kMaxTiles = 32;
+constexpr int kMaxTiles = 16;
 TileEntry g_tiles[kMaxTiles]{};
-std::atomic<u64> g_lastFocusedTid{0};
+uintptr_t g_baseTile = 0; // slot 0 tile address (lowest tile addr; stride = 0x9F0)
 std::atomic<s32> g_lastFocusedSlot{-1};
 std::atomic<bool> g_loggedBoot{false};
 
-void RecordTile(uintptr_t tile, u64 appId) {
-    if (tile == 0 || appId == 0) return;
+// Returns true only when this tile's appId is new or changed (avoids per-frame SD spam!)
+bool RecordTileIfChanged(uintptr_t tile, u64 appId) {
+    if (tile == 0 || appId == 0) return false;
+    if (g_baseTile == 0 || tile < g_baseTile)
+        g_baseTile = tile;
+
     for (int i = 0; i < kMaxTiles; ++i) {
         if (g_tiles[i].tile == tile) {
+            if (g_tiles[i].appId == appId) return false;
             g_tiles[i].appId = appId;
-            return;
+            return true;
         }
     }
     for (int i = 0; i < kMaxTiles; ++i) {
         if (g_tiles[i].tile == 0) {
             g_tiles[i].tile = tile;
             g_tiles[i].appId = appId;
-            return;
+            return true;
         }
     }
+    return false;
 }
 
-u64 LookupTile(uintptr_t tile) {
-    if (tile == 0) return 0;
+u64 LookupSlot(s32 slot) {
+    if (slot < 0 || slot >= 12 || g_baseTile == 0) return 0;
+    const uintptr_t expected = g_baseTile + static_cast<uintptr_t>(slot) * 0x9F0u;
     for (int i = 0; i < kMaxTiles; ++i) {
-        if (g_tiles[i].tile == tile)
+        if (g_tiles[i].tile == expected)
             return g_tiles[i].appId;
     }
     return 0;
@@ -53,10 +60,7 @@ u64 LookupTile(uintptr_t tile) {
 using FindPaneFn = void* (*)(void* pane, const char* name);
 using GetMaterialFn = void* (*)(void* pic);
 
-// Hook 0: Prevent qlaunch's built-in rtld::Init from scanning our exLaunch rtld
-// (including its split JIT RX sub-ranges!) or any split RX sub-range of main.
-// qlaunch has no external subsdks, so skipping both ranges lets rtld::Init finish
-// cleanly without hitting its 0x0954 infinite hang loop or zeroing our .bss!
+// Hook 0: Skip our exLaunch rtld (and main's RX chunks) inside qlaunch's built-in rtld::Init
 HOOK_DEFINE_INLINE(HookSkipSelfInQlaunchRtld) {
     static void Callback(exl::hook::InlineCtx* ctx) {
         const auto& self   = exl::util::GetSelfModuleInfo().m_Total;
@@ -64,49 +68,62 @@ HOOK_DEFINE_INLINE(HookSkipSelfInQlaunchRtld) {
         const uintptr_t addr = static_cast<uintptr_t>(ctx->X[2]);
         if ((addr >= self.m_Start && addr < self.GetEnd()) ||
             (addr >= target.m_Start && addr < target.GetEnd())) {
-            ctx->W[8] = 0; // make CMP W8, #3 fail -> B.NE 0x0844 skips this RX chunk
+            ctx->W[8] = 0;
         }
     }
 };
 
-// Hook 1: ResidentMenu binds an ApplicationId to an RdtBtnIconGame tile
-HOOK_DEFINE_INLINE(HookBindIcon) {
+// Hook 1: RdtBase.bflyt built — inspect L_BgNml / P_Bg_00 and dump TextureInfo layout (read-only)
+HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
+    static void Callback(exl::hook::InlineCtx* ctx) {
+        const uintptr_t layout = static_cast<uintptr_t>(ctx->X[19]);
+        if (layout == 0) return;
+        void* rootPane = *reinterpret_cast<void**>(layout + 0x18);
+        if (!rootPane) return;
+
+        const uintptr_t base = exl::util::modules::GetTargetStart();
+        auto findPane = reinterpret_cast<FindPaneFn>(base + kOffFindPaneByName);
+        auto getMat   = reinterpret_cast<GetMaterialFn>(base + kOffPictureGetMaterial);
+
+        void* lBg = findPane(rootPane, "L_BgNml");
+        void* bgPane = findPane(rootPane, "P_Bg_00");
+        if (!bgPane && lBg) bgPane = findPane(lBg, "P_Bg_00");
+
+        void* mat = bgPane ? getMat(bgPane) : nullptr;
+        void* texMaps = mat ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mat) + 0x18) : nullptr;
+        void* texInfo = texMaps ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(texMaps) + 0x08) : nullptr;
+
+        if (!g_loggedBoot.exchange(true)) {
+            dynbg::sd::LogLine("[BOOT] qlaunch-dynbg Phase 1b active! base=0x%lX",
+                               static_cast<unsigned long>(base));
+        }
+        dynbg::sd::LogLine("[RDTBASE] layout=0x%lX root=%p L_BgNml=%p P_Bg_00=%p mat=%p texInfo=%p",
+                           static_cast<unsigned long>(layout), rootPane, lBg, bgPane, mat, texInfo);
+
+        if (texInfo) {
+            const u64* q = reinterpret_cast<const u64*>(texInfo);
+            dynbg::sd::LogLine("[TEXINFO] [0]=%016lX [1]=%016lX [2]=%016lX [3]=%016lX",
+                               static_cast<unsigned long>(q[0]), static_cast<unsigned long>(q[1]),
+                               static_cast<unsigned long>(q[2]), static_cast<unsigned long>(q[3]));
+            dynbg::sd::LogLine("[TEXINFO] [4]=%016lX [5]=%016lX [6]=%016lX [7]=%016lX",
+                               static_cast<unsigned long>(q[4]), static_cast<unsigned long>(q[5]),
+                               static_cast<unsigned long>(q[6]), static_cast<unsigned long>(q[7]));
+        }
+    }
+};
+
+// Hook 2: Game tile bound to an AppItem — log ONLY when (tile, appId) changes (zero lag!)
+HOOK_DEFINE_INLINE(HookBindIconWithItem) {
     static void Callback(exl::hook::InlineCtx* ctx) {
         const uintptr_t tile = static_cast<uintptr_t>(ctx->X[19]);
-        const uintptr_t appIdPtr = static_cast<uintptr_t>(ctx->X[1]);
-        if (tile == 0 || appIdPtr == 0) return;
-        const u64 appId = *reinterpret_cast<const u64*>(appIdPtr);
-        RecordTile(tile, appId);
-        if (!g_loggedBoot.exchange(true)) {
-            dynbg::sd::LogLine("[BOOT] qlaunch-dynbg Phase 1 active! base=0x%lX",
-                               static_cast<unsigned long>(exl::util::modules::GetTargetStart()));
-        }
-        dynbg::sd::LogLine("[BIND] tile=0x%lX tid=%016lX",
-                           static_cast<unsigned long>(tile),
-                           static_cast<unsigned long>(appId));
-    }
-};
+        const uintptr_t item = static_cast<uintptr_t>(ctx->X[20]);
+        if (tile == 0 || item == 0) return;
 
-// Hook 2: ResidentMenu focus changed across the 12 Home Menu game icons
-HOOK_DEFINE_INLINE(HookFocusChange) {
-    static void Callback(exl::hook::InlineCtx* ctx) {
-        const uintptr_t menu = static_cast<uintptr_t>(ctx->X[0]);
-        const uintptr_t menuPlus7000 = static_cast<uintptr_t>(ctx->X[20]);
-        if (menu == 0 || menuPlus7000 == 0) return;
-
-        const s32 slot = *reinterpret_cast<const s32*>(menuPlus7000 + 0x9FC);
-        const uintptr_t tileArray = *reinterpret_cast<const uintptr_t*>(menu + 0x7958);
-        uintptr_t tile = 0;
-        u64 appId = 0;
-        if (slot >= 0 && slot < 12 && tileArray != 0) {
-            tile = reinterpret_cast<const uintptr_t*>(tileArray)[slot];
-            appId = LookupTile(tile);
-        }
-
-        if (slot != g_lastFocusedSlot.load() || appId != g_lastFocusedTid.load()) {
-            g_lastFocusedSlot.store(slot);
-            g_lastFocusedTid.store(appId);
-            dynbg::sd::LogLine("[FOCUS] slot=%d tile=0x%lX tid=%016lX",
+        const u64 appId = *reinterpret_cast<const u64*>(item);
+        if (RecordTileIfChanged(tile, appId)) {
+            const s32 slot = (g_baseTile && tile >= g_baseTile)
+                ? static_cast<s32>((tile - g_baseTile) / 0x9F0u) : -1;
+            dynbg::sd::LogLine("[BIND] slot=%d tile=0x%lX tid=%016lX",
                                slot,
                                static_cast<unsigned long>(tile),
                                static_cast<unsigned long>(appId));
@@ -114,28 +131,16 @@ HOOK_DEFINE_INLINE(HookFocusChange) {
     }
 };
 
-// Hook 3: RdtBg.bflyt built — inspect P_Bg_00 pane, Material and TextureInfo (read-only in Phase 1)
-HOOK_DEFINE_INLINE(HookRdtBgBuild) {
+// Hook 3: SeGameIconScroll — fires on left/right navigation with focused slot in W1 (0..11)
+HOOK_DEFINE_INLINE(HookFocusScroll) {
     static void Callback(exl::hook::InlineCtx* ctx) {
-        const uintptr_t layoutSlot = static_cast<uintptr_t>(ctx->X[21]);
-        if (layoutSlot == 0) return;
-        void* layout = *reinterpret_cast<void**>(layoutSlot);
-        if (!layout) return;
-
-        void* rootPane = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(layout) + 0x18);
-        if (!rootPane) return;
-
-        const uintptr_t base = exl::util::modules::GetTargetStart();
-        auto findPane = reinterpret_cast<FindPaneFn>(base + kOffFindPaneByName);
-        auto getMat   = reinterpret_cast<GetMaterialFn>(base + kOffPictureGetMaterial);
-
-        void* bgPane = findPane(rootPane, "P_Bg_00");
-        void* mat = bgPane ? getMat(bgPane) : nullptr;
-        void* texMaps = mat ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mat) + 0x18) : nullptr;
-        void* texInfo = texMaps ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(texMaps) + 0x08) : nullptr;
-
-        dynbg::sd::LogLine("[RDTBG] layout=%p root=%p P_Bg_00=%p mat=%p texInfo=%p",
-                           layout, rootPane, bgPane, mat, texInfo);
+        const s32 slot = static_cast<s32>(ctx->W[1]);
+        if (slot < 0 || slot >= 12) return;
+        if (slot != g_lastFocusedSlot.exchange(slot)) {
+            const u64 appId = LookupSlot(slot);
+            dynbg::sd::LogLine("[FOCUS] slot=%d tid=%016lX",
+                               slot, static_cast<unsigned long>(appId));
+        }
     }
 };
 
@@ -145,11 +150,10 @@ extern "C" void exl_main(void* x0, void* x1) {
     exl::hook::Initialize();
 
     HookSkipSelfInQlaunchRtld::InstallAtOffset(kOffRtldModuleTypeCheck);
-    HookBindIcon::InstallAtOffset(kOffBindIconAfterGetAppId);
-    HookFocusChange::InstallAtOffset(kOffFocusChange);
-    HookRdtBgBuild::InstallAtOffset(kOffRdtBgAfterBuild);
+    HookRdtBaseBuild::InstallAtOffset(kOffRdtBaseAfterBuild);
+    HookBindIconWithItem::InstallAtOffset(kOffBindIconWithItem);
+    HookFocusScroll::InstallAtOffset(kOffSeGameIconScroll);
 
-    // Jump into stock qlaunch main entrypoint
     exl::hook::CallTargetEntrypoint(x0, x1);
 }
 
