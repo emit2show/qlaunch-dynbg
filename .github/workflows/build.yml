@@ -18,15 +18,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Switch portlibs for Manager NRO
+        run: |
+          dkp-pacman -Syu --noconfirm --needed \
+            switch-sdl2 switch-sdl2_ttf switch-freetype switch-harfbuzz \
+            switch-bzip2 switch-libpng switch-curl switch-mbedtls \
+            switch-jansson switch-libjpeg-turbo switch-minizip switch-zlib
+
       - name: Build exLaunch rtld + main.npdm
         run: |
           make -j$(nproc)
+
+      - name: Build Manager NRO (qlaunch-dynbg.nro)
+        run: |
+          make -C manager BUILD_NUM=${{ github.run_number }} -j$(nproc)
 
       - name: Package SD card zip
         run: |
           mkdir -p dist/atmosphere/contents/0100000000001000/exefs
           cp deploy/rtld dist/atmosphere/contents/0100000000001000/exefs/rtld
           cp deploy/main.npdm dist/atmosphere/contents/0100000000001000/exefs/main.npdm
+          mkdir -p dist/switch/qlaunch-dynbg
+          cp manager/qlaunch-dynbg.nro dist/switch/qlaunch-dynbg/qlaunch-dynbg.nro
           mkdir -p dist/config/qlaunch-dynbg
           python3 -c "import os, zipfile; z=zipfile.ZipFile('qlaunch-dynbg.zip','w',zipfile.ZIP_DEFLATED); [z.write(os.path.join(r,f), os.path.relpath(os.path.join(r,f),'dist')) for r,_,fs in os.walk('dist') for f in fs]; z.close()"
 
@@ -34,12 +47,16 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: qlaunch-dynbg
-          path: qlaunch-dynbg.zip
+          path: |
+            qlaunch-dynbg.zip
+            manager/qlaunch-dynbg.nro
 
       - name: Publish latest release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: qlaunch-dynbg (latest)
-          files: qlaunch-dynbg.zip
+          name: qlaunch-dynbg (build ${{ github.run_number }})
+          files: |
+            qlaunch-dynbg.zip
+            manager/qlaunch-dynbg.nro
           make_latest: true
