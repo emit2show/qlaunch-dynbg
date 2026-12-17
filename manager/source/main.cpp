@@ -1,19 +1,21 @@
 #include <switch.h>
-#include <SDL2/SDL.h>
-#include <SDL2/SDL_ttf.h>
 #include <curl/curl.h>
 #include <jansson.h>
 #include <jpeglib.h>
 #include <zlib.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #pragma GCC diagnostic push
@@ -28,21 +30,49 @@
 #define STBI_NO_LINEAR
 #define STBI_NO_HDR
 #include "stb_image.h"
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
 #pragma GCC diagnostic pop
+
 #include "dxt1.hpp"
 
 #ifndef DYNBG_BUILD_NUM
 #define DYNBG_BUILD_NUM 1
 #endif
 
-namespace fs = std::filesystem;
-
 static constexpr int kWinW = 1280;
 static constexpr int kWinH = 720;
-static constexpr const char* kCfgDir    = "sdmc:/config/qlaunch-dynbg";
-static constexpr const char* kKeyPath   = "sdmc:/config/qlaunch-dynbg/sgdb_key.txt";
-static constexpr const char* kLogPath   = "sdmc:/config/qlaunch-dynbg/manager.log";
-static constexpr const char* kRepoSlug  = "emit2show/qlaunch-dynbg";
+static constexpr const char* kCfgDir   = "sdmc:/config/qlaunch-dynbg";
+static constexpr const char* kKeyPath  = "sdmc:/config/qlaunch-dynbg/sgdb_key.txt";
+static constexpr const char* kLogPath  = "sdmc:/config/qlaunch-dynbg/manager.log";
+static constexpr const char* kRepoSlug = "emit2show/qlaunch-dynbg";
+
+// ============================================================================
+// POSIX filesystem helpers (no std::filesystem, zero exception/abort risk)
+// ============================================================================
+static void EnsureDirs(const std::string& path) {
+    std::string cur;
+    cur.reserve(path.size());
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' && cur.size() > 1 && cur.back() == '/') {
+            if (cur == "sdmc:/") continue;
+            mkdir(cur.c_str(), 0777);
+        }
+    }
+    if (!cur.empty() && cur != "sdmc:/") mkdir(cur.c_str(), 0777);
+}
+
+static bool FileExists(const std::string& path) {
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0;
+}
+
+static std::string ParentDir(const std::string& path) {
+    size_t p = path.find_last_of('/');
+    return (p == std::string::npos) ? std::string{} : path.substr(0, p);
+}
 
 static void MgrLog(const char* msg) {
     FILE* f = std::fopen(kLogPath, "a");
@@ -53,6 +83,233 @@ static void MgrLog(const char* msg) {
     }
 }
 
+// ============================================================================
+// Pure libnx Framebuffer + stb_truetype 2D Canvas (zero SDL2 / Mesa / EGL)
+// ============================================================================
+struct Color {
+    uint8_t r, g, b, a;
+};
+
+static inline uint32_t PackRGBA(Color c) {
+    return (static_cast<uint32_t>(c.a) << 24) |
+           (static_cast<uint32_t>(c.b) << 16) |
+           (static_cast<uint32_t>(c.g) << 8)  |
+           static_cast<uint32_t>(c.r);
+}
+
+struct ImageRGBA {
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> px; // RGBA8888
+};
+
+struct CachedGlyph {
+    int w = 0, h = 0;
+    int xoff = 0, yoff = 0;
+    int advance = 0;
+    std::vector<uint8_t> bmp;
+};
+
+class Canvas {
+public:
+    bool init(const void* ttfData) {
+        m_nwin = nwindowGetDefault();
+        if (!m_nwin) return false;
+        if (R_FAILED(framebufferCreate(&m_fb, m_nwin, kWinW, kWinH, PIXEL_FORMAT_RGBA_8888, 2)))
+            return false;
+        if (R_FAILED(framebufferMakeLinear(&m_fb))) {
+            framebufferClose(&m_fb);
+            return false;
+        }
+        m_fbOk = true;
+        if (ttfData) {
+            m_fontOk = stbtt_InitFont(&m_font, static_cast<const unsigned char*>(ttfData), 0) != 0;
+        }
+        return true;
+    }
+
+    void close() {
+        if (m_fbOk) {
+            framebufferClose(&m_fb);
+            m_fbOk = false;
+        }
+    }
+
+    void beginFrame() {
+        u32 strideBytes = 0;
+        m_buf = static_cast<uint32_t*>(framebufferBegin(&m_fb, &strideBytes));
+        m_stridePx = static_cast<int>(strideBytes / 4);
+    }
+
+    void endFrame() {
+        framebufferEnd(&m_fb);
+        m_buf = nullptr;
+    }
+
+    void fillRect(int x, int y, int w, int h, Color c) {
+        if (!m_buf || w <= 0 || h <= 0) return;
+        int x0 = std::max(0, x);
+        int y0 = std::max(0, y);
+        int x1 = std::min(kWinW, x + w);
+        int y1 = std::min(kWinH, y + h);
+        if (x0 >= x1 || y0 >= y1) return;
+
+        const uint32_t col = PackRGBA(c);
+        for (int yy = y0; yy < y1; ++yy) {
+            uint32_t* row = m_buf + yy * m_stridePx;
+            for (int xx = x0; xx < x1; ++xx) row[xx] = col;
+        }
+    }
+
+    void drawBorder(int x, int y, int w, int h, Color c, int t = 2) {
+        fillRect(x, y, w, t, c);
+        fillRect(x, y + h - t, w, t, c);
+        fillRect(x, y, t, h, c);
+        fillRect(x + w - t, y, t, h, c);
+    }
+
+    void drawImage(const ImageRGBA& img, int dx, int dy, int dw, int dh) {
+        if (!m_buf || img.w <= 0 || img.h <= 0 || img.px.empty() || dw <= 0 || dh <= 0) return;
+        const int x0 = std::max(0, dx);
+        const int y0 = std::max(0, dy);
+        const int x1 = std::min(kWinW, dx + dw);
+        const int y1 = std::min(kWinH, dy + dh);
+
+        for (int yy = y0; yy < y1; ++yy) {
+            int sy = ((yy - dy) * img.h) / dh;
+            if (sy >= img.h) sy = img.h - 1;
+            const uint8_t* srcRow = img.px.data() + static_cast<size_t>(sy) * img.w * 4;
+            uint32_t* dstRow = m_buf + yy * m_stridePx;
+            for (int xx = x0; xx < x1; ++xx) {
+                int sx = ((xx - dx) * img.w) / dw;
+                if (sx >= img.w) sx = img.w - 1;
+                const uint8_t* p = srcRow + sx * 4;
+                dstRow[xx] = (0xFFu << 24) |
+                             (static_cast<uint32_t>(p[2]) << 16) |
+                             (static_cast<uint32_t>(p[1]) << 8)  |
+                             static_cast<uint32_t>(p[0]);
+            }
+        }
+    }
+
+    void drawText(int x, int y, int sizePx, Color c, const std::string& text, int maxW = 0) {
+        if (!m_buf || !m_fontOk || text.empty()) return;
+        const float scale = stbtt_ScaleForPixelHeight(&m_font, static_cast<float>(sizePx));
+        int ascent = 0, descent = 0, lineGap = 0;
+        stbtt_GetFontVMetrics(&m_font, &ascent, &descent, &lineGap);
+        const int baselineOff = static_cast<int>(ascent * scale);
+        const int lineStep    = static_cast<int>((ascent - descent + lineGap) * scale) + 4;
+
+        int penX = x;
+        int penY = y + baselineOff;
+
+        size_t i = 0;
+        while (i < text.size()) {
+            uint32_t cp = decodeUtf8(text, i);
+            if (cp == '\n') {
+                penX = x;
+                penY += lineStep;
+                continue;
+            }
+            const CachedGlyph& g = getGlyph(sizePx, cp, scale);
+            if (maxW > 0 && penX + g.advance > x + maxW && penX > x) {
+                penX = x;
+                penY += lineStep;
+            }
+            if (g.w > 0 && g.h > 0) {
+                const int gx0 = penX + g.xoff;
+                const int gy0 = penY + g.yoff;
+                for (int row = 0; row < g.h; ++row) {
+                    int py = gy0 + row;
+                    if (py < 0 || py >= kWinH) continue;
+                    uint32_t* dst = m_buf + py * m_stridePx;
+                    const uint8_t* src = g.bmp.data() + row * g.w;
+                    for (int col = 0; col < g.w; ++col) {
+                        uint8_t a = src[col];
+                        if (a == 0) continue;
+                        int px = gx0 + col;
+                        if (px < 0 || px >= kWinW) continue;
+                        if (a == 255) {
+                            dst[px] = PackRGBA(c);
+                        } else {
+                            uint32_t bg = dst[px];
+                            uint32_t br = bg & 0xFF;
+                            uint32_t bgc = (bg >> 8) & 0xFF;
+                            uint32_t bb = (bg >> 16) & 0xFF;
+                            uint32_t ia = 255 - a;
+                            uint32_t nr = (c.r * a + br * ia) / 255;
+                            uint32_t ng = (c.g * a + bgc * ia) / 255;
+                            uint32_t nb = (c.b * a + bb * ia) / 255;
+                            dst[px] = (0xFFu << 24) | (nb << 16) | (ng << 8) | nr;
+                        }
+                    }
+                }
+            }
+            penX += g.advance;
+        }
+    }
+
+private:
+    static uint32_t decodeUtf8(const std::string& s, size_t& i) {
+        unsigned char c = static_cast<unsigned char>(s[i++]);
+        if (c < 0x80) return c;
+        if ((c & 0xE0) == 0xC0 && i < s.size()) {
+            uint32_t cp = (c & 0x1F) << 6;
+            cp |= (static_cast<unsigned char>(s[i++]) & 0x3F);
+            return cp;
+        }
+        if ((c & 0xF0) == 0xE0 && i + 1 < s.size()) {
+            uint32_t cp = (c & 0x0F) << 12;
+            cp |= (static_cast<unsigned char>(s[i++]) & 0x3F) << 6;
+            cp |= (static_cast<unsigned char>(s[i++]) & 0x3F);
+            return cp;
+        }
+        if ((c & 0xF8) == 0xF0 && i + 2 < s.size()) {
+            uint32_t cp = (c & 0x07) << 18;
+            cp |= (static_cast<unsigned char>(s[i++]) & 0x3F) << 12;
+            cp |= (static_cast<unsigned char>(s[i++]) & 0x3F) << 6;
+            cp |= (static_cast<unsigned char>(s[i++]) & 0x3F);
+            return cp;
+        }
+        return '?';
+    }
+
+    const CachedGlyph& getGlyph(int sizePx, uint32_t cp, float scale) {
+        const uint64_t key = (static_cast<uint64_t>(sizePx) << 32) | cp;
+        auto it = m_cache.find(key);
+        if (it != m_cache.end()) return it->second;
+
+        CachedGlyph g{};
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&m_font, static_cast<int>(cp), &adv, &lsb);
+        g.advance = static_cast<int>(adv * scale + 0.5f);
+
+        int w = 0, h = 0, xoff = 0, yoff = 0;
+        unsigned char* bmp = stbtt_GetCodepointBitmap(&m_font, scale, scale, static_cast<int>(cp), &w, &h, &xoff, &yoff);
+        if (bmp && w > 0 && h > 0) {
+            g.w = w;
+            g.h = h;
+            g.xoff = xoff;
+            g.yoff = yoff;
+            g.bmp.assign(bmp, bmp + static_cast<size_t>(w) * h);
+        }
+        if (bmp) stbtt_FreeBitmap(bmp, nullptr);
+
+        auto [ins, _] = m_cache.emplace(key, std::move(g));
+        return ins->second;
+    }
+
+    NWindow* m_nwin = nullptr;
+    Framebuffer m_fb{};
+    bool m_fbOk = false;
+    uint32_t* m_buf = nullptr;
+    int m_stridePx = kWinW;
+
+    stbtt_fontinfo m_font{};
+    bool m_fontOk = false;
+    std::unordered_map<uint64_t, CachedGlyph> m_cache;
+};
+
 static std::string TruncateUtf8(const std::string& s, size_t maxBytes) {
     if (s.size() <= maxBytes) return s;
     size_t n = maxBytes;
@@ -60,6 +317,9 @@ static std::string TruncateUtf8(const std::string& s, size_t maxBytes) {
     return s.substr(0, n) + "...";
 }
 
+// ============================================================================
+// Data structures & HTTP helpers (libcurl + mbedtls)
+// ============================================================================
 struct GameItem {
     u64 tid = 0;
     std::string tidHex;
@@ -74,9 +334,6 @@ struct HeroCandidate {
     int height = 0;
 };
 
-// ============================================================================
-// HTTP helpers (libcurl + mbedtls)
-// ============================================================================
 static size_t CurlWriteStr(void* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::string*>(userdata);
     out->append(static_cast<const char*>(ptr), size * nmemb);
@@ -168,9 +425,35 @@ static bool HttpDownloadFile(const std::string& url, const std::string& dstPath)
 }
 
 // ============================================================================
-// Image resize (1280x720 cover-fit) + optimized JPEG save via libjpeg-turbo
+// Image decode + 1280x720 cover-fit JPEG + pre-encoded 460 KB DXT1
 // ============================================================================
-static bool DecodeScaleAndSaveJpeg720(const std::string& imgBytes, const std::string& outPath) {
+static bool DecodeImageMemory(const std::string& bytes, ImageRGBA& out) {
+    out = {};
+    if (bytes.empty()) return false;
+    int w = 0, h = 0, ch = 0;
+    stbi_uc* px = stbi_load_from_memory(
+        reinterpret_cast<const stbi_uc*>(bytes.data()),
+        static_cast<int>(bytes.size()), &w, &h, &ch, 4);
+    if (!px || w <= 0 || h <= 0) {
+        if (px) stbi_image_free(px);
+        return false;
+    }
+    out.w = w;
+    out.h = h;
+    out.px.assign(px, px + static_cast<size_t>(w) * h * 4);
+    stbi_image_free(px);
+    return true;
+}
+
+static bool DecodeImageFile(const std::string& path, ImageRGBA& out) {
+    out = {};
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return DecodeImageMemory(data, out);
+}
+
+static bool DecodeScaleAndSaveBg(const std::string& imgBytes, const std::string& jpgPath) {
     int srcW = 0, srcH = 0, ch = 0;
     stbi_uc* src = stbi_load_from_memory(
         reinterpret_cast<const stbi_uc*>(imgBytes.data()),
@@ -231,10 +514,10 @@ static bool DecodeScaleAndSaveJpeg720(const std::string& imgBytes, const std::st
     }
     stbi_image_free(src);
 
-    std::error_code ec;
-    fs::create_directories(kCfgDir, ec);
+    EnsureDirs(kCfgDir);
 
-    FILE* fp = std::fopen(outPath.c_str(), "wb");
+    // 1) Save 1280x720 preview JPEG
+    FILE* fp = std::fopen(jpgPath.c_str(), "wb");
     if (!fp) return false;
 
     jpeg_compress_struct cinfo{};
@@ -255,13 +538,11 @@ static bool DecodeScaleAndSaveJpeg720(const std::string& imgBytes, const std::st
         JSAMPROW row = dst.data() + static_cast<size_t>(cinfo.next_scanline) * dstW * 3;
         jpeg_write_scanlines(&cinfo, &row, 1);
     }
-
     jpeg_finish_compress(&cinfo);
     jpeg_destroy_compress(&cinfo);
     std::fclose(fp);
 
-    // Also pre-encode 1280x720 DXT1 (460,800 bytes) with subtle bottom readability vignette
-    // so qlaunch-dynbg loads it in ~3 ms with <1 MiB RAM footprint!
+    // 2) Pre-encode 1280x720 DXT1 (460,800 bytes) with subtle readability vignette
     std::vector<uint8_t> rgba(static_cast<size_t>(dstW) * dstH * 4);
     for (int y = 0; y < dstH; ++y) {
         const int shade = 220 - (y * 76) / dstH;
@@ -277,37 +558,17 @@ static bool DecodeScaleAndSaveJpeg720(const std::string& imgBytes, const std::st
     std::vector<uint8_t> dxt1(static_cast<size_t>((dstW / 4) * (dstH / 4) * 8));
     dynbg::img::EncodeDxt1(rgba.data(), dstW, dstH, dxt1.data());
 
-    std::string dxtPath = outPath;
+    std::string dxtPath = jpgPath;
     if (dxtPath.size() > 4 && dxtPath.substr(dxtPath.size() - 4) == ".jpg")
         dxtPath = dxtPath.substr(0, dxtPath.size() - 4) + ".dxt1";
     else
         dxtPath += ".dxt1";
+
     if (FILE* df = std::fopen(dxtPath.c_str(), "wb")) {
         std::fwrite(dxt1.data(), 1, dxt1.size(), df);
         std::fclose(df);
     }
     return true;
-}
-
-static SDL_Texture* LoadTextureFromMemory(SDL_Renderer* ren, const std::string& bytes) {
-    int w = 0, h = 0, ch = 0;
-    stbi_uc* px = stbi_load_from_memory(
-        reinterpret_cast<const stbi_uc*>(bytes.data()),
-        static_cast<int>(bytes.size()), &w, &h, &ch, 4);
-    if (!px) return nullptr;
-
-    SDL_Texture* tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, w, h);
-    if (tex) SDL_UpdateTexture(tex, nullptr, px, w * 4);
-    stbi_image_free(px);
-    return tex;
-}
-
-static SDL_Texture* LoadTextureFromFile(SDL_Renderer* ren, const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return nullptr;
-    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (data.empty()) return nullptr;
-    return LoadTextureFromMemory(ren, data);
 }
 
 // ============================================================================
@@ -341,8 +602,7 @@ static std::string LoadApiKey() {
 }
 
 static void SaveApiKey(const std::string& key) {
-    std::error_code ec;
-    fs::create_directories(kCfgDir, ec);
+    EnsureDirs(kCfgDir);
     std::ofstream out(kKeyPath, std::ios::trunc);
     out << key;
 }
@@ -352,9 +612,8 @@ static std::string BgPathFor(const std::string& tidHex) {
 }
 
 static bool HasBgFor(const std::string& tidHex) {
-    std::error_code ec;
-    return fs::exists(std::string(kCfgDir) + "/" + tidHex + ".dxt1", ec) ||
-           fs::exists(BgPathFor(tidHex), ec);
+    return FileExists(std::string(kCfgDir) + "/" + tidHex + ".dxt1") ||
+           FileExists(BgPathFor(tidHex));
 }
 
 static std::vector<GameItem> LoadInstalledGames() {
@@ -484,7 +743,6 @@ static bool ExtractZipToSdmc(const std::string& zipPath, int& extractedCount) {
     in.close();
     if (data.size() < 22) return false;
 
-    // Locate End of Central Directory (0x06054B50)
     size_t eocd = std::string::npos;
     const size_t minOff = data.size() > 65557 ? data.size() - 65557 : 0;
     for (size_t i = data.size() - 22; ; --i) {
@@ -539,15 +797,13 @@ static bool ExtractZipToSdmc(const std::string& zipPath, int& extractedCount) {
 
         std::string dst = "sdmc:/" + rel;
         std::string tmp = dst + ".tmp";
-        std::error_code ec;
-        fs::create_directories(fs::path(dst).parent_path(), ec);
+        EnsureDirs(ParentDir(dst));
         FILE* out = std::fopen(tmp.c_str(), "wb");
         if (!out) return false;
         if (!outBytes.empty()) std::fwrite(outBytes.data(), 1, outBytes.size(), out);
         std::fclose(out);
-        fs::remove(dst, ec);
-        fs::rename(tmp, dst, ec);
-        if (!ec) ++extractedCount;
+        std::remove(dst.c_str());
+        if (std::rename(tmp.c_str(), dst.c_str()) == 0) ++extractedCount;
     }
     return extractedCount > 0;
 }
@@ -590,50 +846,19 @@ static std::string RunGitHubAutoUpdate() {
 
     int count = 0;
     bool ok = ExtractZipToSdmc(zipPath, count);
-    std::error_code ec;
-    fs::remove(zipPath, ec);
+    std::remove(zipPath.c_str());
     if (!ok) return "Falha ao extrair a atualizacao.";
 
     return "Atualizado (" + relName + ", " + std::to_string(count) + " ficheiros)! Reinicia a Switch.";
 }
 
 // ============================================================================
-// Minimal SDL2 UI Renderer
+// Main
 // ============================================================================
-static void FillRect(SDL_Renderer* r, int x, int y, int w, int h, SDL_Color c) {
-    SDL_SetRenderDrawColor(r, c.r, c.g, c.b, c.a);
-    SDL_Rect rc{x, y, w, h};
-    SDL_RenderFillRect(r, &rc);
-}
-
-static void DrawBorder(SDL_Renderer* r, int x, int y, int w, int h, SDL_Color c, int t = 2) {
-    SDL_SetRenderDrawColor(r, c.r, c.g, c.b, c.a);
-    for (int i = 0; i < t; ++i) {
-        SDL_Rect rc{x + i, y + i, w - i * 2, h - i * 2};
-        SDL_RenderDrawRect(r, &rc);
-    }
-}
-
-static void DrawText(SDL_Renderer* r, TTF_Font* font, const std::string& text, int x, int y, SDL_Color c, int maxW = 0) {
-    if (!font || text.empty()) return;
-    SDL_Surface* surf = maxW > 0
-        ? TTF_RenderUTF8_Blended_Wrapped(font, text.c_str(), c, static_cast<Uint32>(maxW))
-        : TTF_RenderUTF8_Blended(font, text.c_str(), c);
-    if (!surf) return;
-    SDL_Texture* tex = SDL_CreateTextureFromSurface(r, surf);
-    if (tex) {
-        SDL_Rect dst{x, y, surf->w, surf->h};
-        SDL_RenderCopy(r, tex, nullptr, &dst);
-        SDL_DestroyTexture(tex);
-    }
-    SDL_FreeSurface(surf);
-}
-
 int main(int, char**) {
-    std::error_code ec;
-    fs::create_directories(kCfgDir, ec);
+    EnsureDirs(kCfgDir);
     if (FILE* f = std::fopen(kLogPath, "w")) {
-        std::fprintf(f, "[MGR] start build #%d\n", DYNBG_BUILD_NUM);
+        std::fprintf(f, "[MGR] Pure libnx FB start build #%d\n", DYNBG_BUILD_NUM);
         std::fclose(f);
     }
 
@@ -641,81 +866,23 @@ int main(int, char**) {
     Result rcNs   = nsInitialize();
     Result rcPl   = plInitialize(PlServiceType_User);
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    {
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "[MGR] services sock=0x%X ns=0x%X pl=0x%X", rcSock, rcNs, rcPl);
-        MgrLog(buf);
-    }
-
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
-        MgrLog(SDL_GetError());
-        curl_global_cleanup();
-        if (R_SUCCEEDED(rcPl)) plExit();
-        if (R_SUCCEEDED(rcNs)) nsExit();
-        if (R_SUCCEEDED(rcSock)) socketExit();
-        return 1;
-    }
-    MgrLog("[MGR] SDL_Init OK");
-
-    const bool ttfOk = (TTF_Init() == 0);
-    MgrLog(ttfOk ? "[MGR] TTF_Init OK" : "[MGR] TTF_Init FAILED");
-
-    SDL_Window* win = SDL_CreateWindow(
-        "qlaunch-dynbg",
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        kWinW, kWinH,
-        SDL_WINDOW_FULLSCREEN);
-    if (!win) {
-        MgrLog("[MGR] SDL_CreateWindow FAILED");
-        MgrLog(SDL_GetError());
-        if (ttfOk) TTF_Quit();
-        SDL_Quit();
-        curl_global_cleanup();
-        if (R_SUCCEEDED(rcPl)) plExit();
-        if (R_SUCCEEDED(rcNs)) nsExit();
-        if (R_SUCCEEDED(rcSock)) socketExit();
-        return 1;
-    }
-    MgrLog("[MGR] SDL_CreateWindow OK");
-
-    // Software renderer avoids Mesa/EGL/Applet-mode GPU crashes on Switch
-    SDL_Renderer* ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
-    if (!ren) {
-        MgrLog("[MGR] SDL_RENDERER_SOFTWARE failed, trying default");
-        ren = SDL_CreateRenderer(win, -1, 0);
-    }
-    if (!ren) {
-        MgrLog("[MGR] SDL_CreateRenderer FAILED");
-        MgrLog(SDL_GetError());
-        SDL_DestroyWindow(win);
-        if (ttfOk) TTF_Quit();
-        SDL_Quit();
-        curl_global_cleanup();
-        if (R_SUCCEEDED(rcPl)) plExit();
-        if (R_SUCCEEDED(rcNs)) nsExit();
-        if (R_SUCCEEDED(rcSock)) socketExit();
-        return 1;
-    }
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    MgrLog("[MGR] SDL_CreateRenderer OK");
 
     PlFontData fontData{};
-    TTF_Font* fontTitle = nullptr;
-    TTF_Font* fontBody  = nullptr;
-    TTF_Font* fontSmall = nullptr;
-    if (ttfOk && R_SUCCEEDED(rcPl) &&
-        R_SUCCEEDED(plGetSharedFontByType(&fontData, PlSharedFontType_Standard)) &&
-        fontData.address && fontData.size > 0) {
-        if (SDL_RWops* rw = SDL_RWFromConstMem(fontData.address, static_cast<int>(fontData.size)))
-            fontTitle = TTF_OpenFontRW(rw, 1, 26);
-        if (SDL_RWops* rw = SDL_RWFromConstMem(fontData.address, static_cast<int>(fontData.size)))
-            fontBody  = TTF_OpenFontRW(rw, 1, 20);
-        if (SDL_RWops* rw = SDL_RWFromConstMem(fontData.address, static_cast<int>(fontData.size)))
-            fontSmall = TTF_OpenFontRW(rw, 1, 16);
-        MgrLog(fontBody ? "[MGR] SharedFont OK" : "[MGR] SharedFont open failed");
-    } else {
-        MgrLog("[MGR] SharedFont unavailable");
+    const void* ttfPtr = nullptr;
+    if (R_SUCCEEDED(rcPl) && R_SUCCEEDED(plGetSharedFontByType(&fontData, PlSharedFontType_Standard))) {
+        ttfPtr = fontData.address;
     }
+
+    Canvas ui;
+    if (!ui.init(ttfPtr)) {
+        MgrLog("[MGR] Framebuffer init failed!");
+        curl_global_cleanup();
+        if (R_SUCCEEDED(rcPl)) plExit();
+        if (R_SUCCEEDED(rcNs)) nsExit();
+        if (R_SUCCEEDED(rcSock)) socketExit();
+        return 1;
+    }
+    MgrLog("[MGR] Framebuffer + font OK");
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad{};
@@ -725,141 +892,144 @@ int main(int, char**) {
     std::vector<GameItem> games = R_SUCCEEDED(rcNs) ? LoadInstalledGames() : std::vector<GameItem>{};
     {
         char buf[96];
-        std::snprintf(buf, sizeof(buf), "[MGR] Loaded %zu games, entering main loop", games.size());
+        std::snprintf(buf, sizeof(buf), "[MGR] Loaded %zu games", games.size());
         MgrLog(buf);
     }
+
     int sel = 0;
     int scroll = 0;
     constexpr int kVisibleRows = 11;
 
-    SDL_Texture* previewTex = nullptr;
+    ImageRGBA previewImg;
     int previewForSel = -1;
 
-    // Hero picker modal state
     bool pickerOpen = false;
     std::string pickerQuery;
     std::vector<HeroCandidate> pickerHeroes;
     int pickerSel = 0;
-    SDL_Texture* pickerPreviewTex = nullptr;
-    int pickerPreviewIdx = -1;
+    ImageRGBA pickerPreviewImg;
 
     std::string statusMsg = apiKey.empty()
-        ? "Premi Y para inserir a tua chave da SteamGridDB."
+        ? "Carrega em Y para inserir a tua chave da SteamGridDB."
         : ("Pronto! " + std::to_string(games.size()) + " jogos/ports encontrados. (Build #" + std::to_string(DYNBG_BUILD_NUM) + ")");
 
     auto reloadMainPreview = [&]() {
-        if (previewTex) { SDL_DestroyTexture(previewTex); previewTex = nullptr; }
+        previewImg = {};
         previewForSel = sel;
         if (sel >= 0 && sel < static_cast<int>(games.size()) && games[sel].hasBg) {
             std::string p = BgPathFor(games[sel].tidHex);
-            if (!fs::exists(p, ec)) p = std::string(kCfgDir) + "/" + games[sel].tidHex + ".png";
-            previewTex = LoadTextureFromFile(ren, p);
+            if (!FileExists(p)) p = std::string(kCfgDir) + "/" + games[sel].tidHex + ".png";
+            DecodeImageFile(p, previewImg);
         }
     };
 
     auto reloadPickerPreview = [&]() {
-        if (pickerPreviewTex) { SDL_DestroyTexture(pickerPreviewTex); pickerPreviewTex = nullptr; }
-        pickerPreviewIdx = pickerSel;
+        pickerPreviewImg = {};
         if (pickerSel >= 0 && pickerSel < static_cast<int>(pickerHeroes.size())) {
             std::string imgBytes;
             if (HttpGet(pickerHeroes[pickerSel].thumb, imgBytes) == 200 && !imgBytes.empty()) {
-                pickerPreviewTex = LoadTextureFromMemory(ren, imgBytes);
+                DecodeImageMemory(imgBytes, pickerPreviewImg);
             }
         }
     };
 
-    const SDL_Color kBg       {14, 18, 27, 255};
-    const SDL_Color kPanel    {24, 31, 46, 255};
-    const SDL_Color kRow      {31, 41, 59, 255};
-    const SDL_Color kRowSel   {38, 56, 84, 255};
-    const SDL_Color kAccent   {56, 189, 248, 255};
-    const SDL_Color kGreen    {34, 197, 94, 255};
-    const SDL_Color kText     {241, 245, 249, 255};
-    const SDL_Color kMuted    {148, 163, 184, 255};
+    const Color kBg      {14, 18, 27, 255};
+    const Color kPanel   {24, 31, 46, 255};
+    const Color kRow     {31, 41, 59, 255};
+    const Color kRowSel  {38, 56, 84, 255};
+    const Color kAccent  {56, 189, 248, 255};
+    const Color kGreen   {34, 197, 94, 255};
+    const Color kAmber   {251, 191, 36, 255};
+    const Color kText    {241, 245, 249, 255};
+    const Color kMuted   {148, 163, 184, 255};
+    const Color kBoxBg   {10, 14, 22, 255};
+    const Color kBorder  {51, 65, 85, 255};
 
     auto renderFrame = [&]() {
-        FillRect(ren, 0, 0, kWinW, kWinH, kBg);
+        ui.beginFrame();
+        ui.fillRect(0, 0, kWinW, kWinH, kBg);
 
         // Header bar
-        FillRect(ren, 0, 0, kWinW, 64, kPanel);
-        DrawText(ren, fontTitle, "qlaunch-dynbg Manager", 28, 16, kText);
+        ui.fillRect(0, 0, kWinW, 64, kPanel);
+        ui.drawText(28, 18, 28, kText, "qlaunch-dynbg Manager");
         std::string badge = "Build #" + std::to_string(DYNBG_BUILD_NUM)
                           + (apiKey.empty() ? "  |  SGDB: Sem chave (Y)" : "  |  SGDB: OK");
-        DrawText(ren, fontSmall, badge, kWinW - 380, 22, apiKey.empty() ? SDL_Color{251, 191, 36, 255} : kGreen);
+        ui.drawText(kWinW - 390, 23, 18, apiKey.empty() ? kAmber : kGreen, badge);
 
         if (!pickerOpen) {
             // Left list panel
-            FillRect(ren, 24, 80, 560, 566, kPanel);
+            ui.fillRect(24, 80, 560, 566, kPanel);
             for (int i = 0; i < kVisibleRows; ++i) {
                 int idx = scroll + i;
                 if (idx >= static_cast<int>(games.size())) break;
                 const auto& g = games[idx];
                 int y = 90 + i * 50;
                 bool isSel = (idx == sel);
-                FillRect(ren, 34, y, 540, 44, isSel ? kRowSel : kRow);
-                if (isSel) DrawBorder(ren, 34, y, 540, 44, kAccent, 2);
+                ui.fillRect(34, y, 540, 44, isSel ? kRowSel : kRow);
+                if (isSel) ui.drawBorder(34, y, 540, 44, kAccent, 2);
 
-                std::string label = TruncateUtf8(g.name, 33);
-                DrawText(ren, fontBody, label, 46, y + 10, kText);
+                ui.drawText(46, y + 11, 22, kText, TruncateUtf8(g.name, 33));
                 if (g.hasBg) {
-                    FillRect(ren, 502, y + 10, 62, 24, kGreen);
-                    DrawText(ren, fontSmall, "FUNDO", 507, y + 12, SDL_Color{10, 20, 15, 255});
+                    ui.fillRect(500, y + 10, 66, 24, kGreen);
+                    ui.drawText(506, y + 13, 16, Color{10, 20, 15, 255}, "FUNDO");
                 }
             }
 
             // Right preview panel
-            FillRect(ren, 604, 80, 652, 566, kPanel);
+            ui.fillRect(604, 80, 652, 566, kPanel);
             if (sel >= 0 && sel < static_cast<int>(games.size())) {
                 const auto& g = games[sel];
-                DrawText(ren, fontTitle, g.name, 626, 98, kText, 610);
-                DrawText(ren, fontSmall, "TitleID: " + g.tidHex + (g.tidHex.rfind("05", 0) == 0 ? " (Port / Forwarder)" : " (Jogo)"), 626, 138, kMuted);
+                ui.drawText(626, 98, 26, kText, TruncateUtf8(g.name, 42));
+                ui.drawText(626, 136, 18, kMuted,
+                    "TitleID: " + g.tidHex + (g.tidHex.rfind("05", 0) == 0 ? " (Port / Forwarder)" : " (Jogo)"));
 
-                SDL_Rect prevBox{626, 174, 608, 342}; // 16:9
-                FillRect(ren, prevBox.x, prevBox.y, prevBox.w, prevBox.h, SDL_Color{10, 14, 22, 255});
-                if (previewTex) {
-                    SDL_RenderCopy(ren, previewTex, nullptr, &prevBox);
+                const int bx = 626, by = 174, bw = 608, bh = 342;
+                ui.fillRect(bx, by, bw, bh, kBoxBg);
+                if (!previewImg.px.empty()) {
+                    ui.drawImage(previewImg, bx, by, bw, bh);
                 } else {
-                    DrawText(ren, fontBody, "Sem fundo personalizado", prevBox.x + 170, prevBox.y + 156, kMuted);
+                    ui.drawText(bx + 175, by + 158, 22, kMuted, "Sem fundo personalizado");
                 }
-                DrawBorder(ren, prevBox.x, prevBox.y, prevBox.w, prevBox.h, SDL_Color{51, 65, 85, 255}, 2);
+                ui.drawBorder(bx, by, bw, bh, kBorder, 2);
             }
 
-            DrawText(ren, fontSmall, statusMsg, 626, 536, kAccent, 610);
-            DrawText(ren, fontSmall, "Nota: os fundos ficam em sdmc:/config/qlaunch-dynbg/<TITLEID>.jpg (720p leve)", 626, 610, kMuted);
+            ui.drawText(626, 536, 18, kAccent, statusMsg, 610);
+            ui.drawText(626, 608, 16, kMuted, "Fundos gravados em sdmc:/config/qlaunch-dynbg/<TITLEID>.dxt1");
 
             // Footer
-            FillRect(ren, 0, 660, kWinW, 60, kPanel);
-            DrawText(ren, fontSmall, "(A) Escolher fundo   (X) Auto-Fill   (Y) Chave SGDB   (-) Remover   (ZL) Atualizar GitHub   (+) Sair", 28, 680, kText);
+            ui.fillRect(0, 660, kWinW, 60, kPanel);
+            ui.drawText(28, 680, 18, kText,
+                "(A) Escolher fundo   (X) Auto-Fill   (Y) Chave SGDB   (-) Remover   (ZL) Atualizar GitHub   (+) Sair");
         } else {
-            // Hero Picker view
-            FillRect(ren, 24, 80, kWinW - 48, 566, kPanel);
+            ui.fillRect(24, 80, kWinW - 48, 566, kPanel);
             std::string title = "SteamGridDB Heroes: \"" + pickerQuery + "\" ("
                               + std::to_string(pickerHeroes.empty() ? 0 : pickerSel + 1)
                               + "/" + std::to_string(pickerHeroes.size()) + ")";
-            DrawText(ren, fontTitle, title, 48, 98, kText);
+            ui.drawText(48, 98, 26, kText, title);
 
-            SDL_Rect bigBox{160, 150, 960, 410};
-            FillRect(ren, bigBox.x, bigBox.y, bigBox.w, bigBox.h, SDL_Color{10, 14, 22, 255});
-            if (pickerPreviewTex) {
-                SDL_RenderCopy(ren, pickerPreviewTex, nullptr, &bigBox);
+            const int bx = 160, by = 150, bw = 960, bh = 410;
+            ui.fillRect(bx, by, bw, bh, kBoxBg);
+            if (!pickerPreviewImg.px.empty()) {
+                ui.drawImage(pickerPreviewImg, bx, by, bw, bh);
             } else {
-                DrawText(ren, fontBody, "A carregar pre-visualizacao...", bigBox.x + 330, bigBox.y + 190, kMuted);
+                ui.drawText(bx + 330, by + 190, 22, kMuted, "A carregar pre-visualizacao...");
             }
-            DrawBorder(ren, bigBox.x, bigBox.y, bigBox.w, bigBox.h, kAccent, 2);
+            ui.drawBorder(bx, by, bw, bh, kAccent, 2);
 
             if (pickerSel >= 0 && pickerSel < static_cast<int>(pickerHeroes.size())) {
                 const auto& h = pickerHeroes[pickerSel];
                 std::string dim = "Resolucao original: " + std::to_string(h.width) + "x" + std::to_string(h.height)
-                                + "  -> sera otimizado para 1280x720 JPEG leve";
-                DrawText(ren, fontSmall, dim, 160, 574, kMuted);
+                                + "  -> otimizado para 1280x720 DXT1 (460 KB)";
+                ui.drawText(160, 574, 17, kMuted, dim);
             }
-            DrawText(ren, fontSmall, statusMsg, 160, 604, kAccent, 960);
+            ui.drawText(160, 604, 18, kAccent, statusMsg, 960);
 
-            FillRect(ren, 0, 660, kWinW, 60, kPanel);
-            DrawText(ren, fontSmall, "(Esquerda / Direita) Ver opcoes   (A) Aplicar este fundo   (Y) Pesquisar outro nome   (B) Voltar", 28, 680, kText);
+            ui.fillRect(0, 660, kWinW, 60, kPanel);
+            ui.drawText(28, 680, 18, kText,
+                "(Esquerda / Direita) Ver opcoes   (A) Aplicar este fundo   (Y) Pesquisar outro nome   (B) Voltar");
         }
 
-        SDL_RenderPresent(ren);
+        ui.endFrame();
     };
 
     reloadMainPreview();
@@ -867,7 +1037,6 @@ int main(int, char**) {
     while (appletMainLoop()) {
         padUpdate(&pad);
         const u64 down = padGetButtonsDown(&pad);
-
         if (down & HidNpadButton_Plus) break;
 
         if (!pickerOpen) {
@@ -885,7 +1054,6 @@ int main(int, char**) {
             if (sel >= scroll + kVisibleRows) scroll = sel - kVisibleRows + 1;
             if (sel != previewForSel) reloadMainPreview();
 
-            // Y: Set SteamGridDB API key
             if (down & HidNpadButton_Y) {
                 std::string entered;
                 if (ShowKeyboard("Chave API SteamGridDB", apiKey, entered, 128)) {
@@ -895,25 +1063,22 @@ int main(int, char**) {
                 }
             }
 
-            // -: Remove current game's background
             if ((down & HidNpadButton_Minus) && !games.empty()) {
                 auto& g = games[sel];
-                fs::remove(BgPathFor(g.tidHex), ec);
-                fs::remove(std::string(kCfgDir) + "/" + g.tidHex + ".dxt1", ec);
-                fs::remove(std::string(kCfgDir) + "/" + g.tidHex + ".png", ec);
+                std::remove(BgPathFor(g.tidHex).c_str());
+                std::remove((std::string(kCfgDir) + "/" + g.tidHex + ".dxt1").c_str());
+                std::remove((std::string(kCfgDir) + "/" + g.tidHex + ".png").c_str());
                 g.hasBg = false;
                 reloadMainPreview();
                 statusMsg = "Fundo removido de " + g.name + ".";
             }
 
-            // ZL: Check & install update from GitHub Releases
             if (down & HidNpadButton_ZL) {
                 statusMsg = "A verificar atualizacao no GitHub (" + std::string(kRepoSlug) + ")...";
                 renderFrame();
                 statusMsg = RunGitHubAutoUpdate();
             }
 
-            // A: Open SteamGridDB hero picker for selected game
             if ((down & HidNpadButton_A) && !games.empty()) {
                 pickerQuery = games[sel].name;
                 statusMsg = "A procurar fundos na SteamGridDB para \"" + pickerQuery + "\"...";
@@ -923,7 +1088,6 @@ int main(int, char**) {
                 if (!pickerHeroes.empty()) {
                     pickerOpen = true;
                     pickerSel = 0;
-                    pickerPreviewIdx = -1;
                     statusMsg = "Escolhe o fundo e carrega A para aplicar.";
                     renderFrame();
                     reloadPickerPreview();
@@ -932,7 +1096,6 @@ int main(int, char**) {
                 }
             }
 
-            // X: Auto-Fill all games missing a background
             if ((down & HidNpadButton_X) && !games.empty()) {
                 if (apiKey.empty()) {
                     statusMsg = "Define primeiro a tua chave SteamGridDB (botao Y).";
@@ -946,7 +1109,7 @@ int main(int, char**) {
                         auto list = SearchSgdbHeroes(apiKey, games[i].name, err);
                         if (!list.empty()) {
                             std::string raw;
-                            if (HttpGet(list[0].url, raw) == 200 && DecodeScaleAndSaveJpeg720(raw, BgPathFor(games[i].tidHex))) {
+                            if (HttpGet(list[0].url, raw) == 200 && DecodeScaleAndSaveBg(raw, BgPathFor(games[i].tidHex))) {
                                 games[i].hasBg = true;
                                 ++done;
                             } else {
@@ -962,10 +1125,9 @@ int main(int, char**) {
                 }
             }
         } else {
-            // Hero Picker controls
             if (down & HidNpadButton_B) {
                 pickerOpen = false;
-                if (pickerPreviewTex) { SDL_DestroyTexture(pickerPreviewTex); pickerPreviewTex = nullptr; }
+                pickerPreviewImg = {};
                 statusMsg = "Voltou a lista de jogos.";
             } else if ((down & (HidNpadButton_Right | HidNpadButton_StickLRight)) && !pickerHeroes.empty()) {
                 pickerSel = (pickerSel + 1) % static_cast<int>(pickerHeroes.size());
@@ -997,14 +1159,14 @@ int main(int, char**) {
                     }
                 }
             } else if ((down & HidNpadButton_A) && pickerSel >= 0 && pickerSel < static_cast<int>(pickerHeroes.size())) {
-                statusMsg = "A transferir e otimizar para 1280x720 JPEG...";
+                statusMsg = "A transferir e otimizar para 1280x720 DXT1...";
                 renderFrame();
                 std::string raw;
                 if (HttpGet(pickerHeroes[pickerSel].url, raw) == 200 &&
-                    DecodeScaleAndSaveJpeg720(raw, BgPathFor(games[sel].tidHex))) {
+                    DecodeScaleAndSaveBg(raw, BgPathFor(games[sel].tidHex))) {
                     games[sel].hasBg = true;
                     pickerOpen = false;
-                    if (pickerPreviewTex) { SDL_DestroyTexture(pickerPreviewTex); pickerPreviewTex = nullptr; }
+                    pickerPreviewImg = {};
                     reloadMainPreview();
                     statusMsg = "Fundo aplicado em " + games[sel].name + "!";
                 } else {
@@ -1014,18 +1176,9 @@ int main(int, char**) {
         }
 
         renderFrame();
-        SDL_Delay(16);
     }
 
-    if (previewTex) SDL_DestroyTexture(previewTex);
-    if (pickerPreviewTex) SDL_DestroyTexture(pickerPreviewTex);
-    if (fontTitle) TTF_CloseFont(fontTitle);
-    if (fontBody) TTF_CloseFont(fontBody);
-    if (fontSmall) TTF_CloseFont(fontSmall);
-    SDL_DestroyRenderer(ren);
-    SDL_DestroyWindow(win);
-    if (ttfOk) TTF_Quit();
-    SDL_Quit();
+    ui.close();
     curl_global_cleanup();
     if (R_SUCCEEDED(rcPl)) plExit();
     if (R_SUCCEEDED(rcNs)) nsExit();
