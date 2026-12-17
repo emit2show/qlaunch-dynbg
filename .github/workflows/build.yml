@@ -22,6 +22,12 @@ jobs:
         run: |
           make -j$(nproc)
 
+      - name: Update libnx to v4.12.0 (HOS 21-23 ABI support)
+        run: |
+          git clone --depth 1 --branch v4.12.0 https://github.com/switchbrew/libnx.git /tmp/libnx
+          make -C /tmp/libnx -j$(nproc) install
+          rm -rf /tmp/libnx
+
       - name: Build Manager NRO (qlaunch-dynbg.nro)
         run: |
           make -C manager BUILD_NUM=${{ github.run_number }} -j$(nproc)
