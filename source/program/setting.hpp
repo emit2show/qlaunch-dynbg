@@ -8,8 +8,8 @@
 #define EXL_USE_FAKEHEAP
 
 namespace exl::setting {
-    /* 10 MiB fake .bss heap for stb_image JPEG/PNG decode buffers. */
-    constexpr size_t HeapSize = 0xA00000;
+    /* Minimal 64 KiB fake heap so qlaunch keeps virtually all of its Applet RAM. */
+    constexpr size_t HeapSize = 0x10000;
 
     /* How large the JIT area will be for hooks. */
     constexpr size_t JitSize = 0x1000;
@@ -20,7 +20,6 @@ namespace exl::setting {
     /* How large the formatting buffer should be for logging. */
     constexpr size_t LogBufferSize = 512;
 
-    /* Sanity checks. */
     static_assert(ALIGN_UP(JitSize, PAGE_SIZE) == JitSize, "");
     static_assert(ALIGN_UP(InlinePoolSize, PAGE_SIZE) == InlinePoolSize, "");
 }
