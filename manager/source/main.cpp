@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -453,6 +454,228 @@ static bool DecodeImageFile(const std::string& path, ImageRGBA& out) {
     return DecodeImageMemory(data, out);
 }
 
+static void BoxBlurH(const std::vector<uint8_t>& src, std::vector<uint8_t>& dst, int w, int h, int radius) {
+    const int diam = radius * 2 + 1;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* srow = src.data() + static_cast<size_t>(y) * w * 3;
+        uint8_t* drow = dst.data() + static_cast<size_t>(y) * w * 3;
+        int sumR = 0, sumG = 0, sumB = 0;
+        for (int i = -radius; i <= radius; ++i) {
+            int x = std::clamp(i, 0, w - 1);
+            sumR += srow[x * 3 + 0];
+            sumG += srow[x * 3 + 1];
+            sumB += srow[x * 3 + 2];
+        }
+        for (int x = 0; x < w; ++x) {
+            drow[x * 3 + 0] = static_cast<uint8_t>(sumR / diam);
+            drow[x * 3 + 1] = static_cast<uint8_t>(sumG / diam);
+            drow[x * 3 + 2] = static_cast<uint8_t>(sumB / diam);
+            int xSub = std::clamp(x - radius, 0, w - 1);
+            int xAdd = std::clamp(x + radius + 1, 0, w - 1);
+            sumR += srow[xAdd * 3 + 0] - srow[xSub * 3 + 0];
+            sumG += srow[xAdd * 3 + 1] - srow[xSub * 3 + 1];
+            sumB += srow[xAdd * 3 + 2] - srow[xSub * 3 + 2];
+        }
+    }
+}
+
+static void BoxBlurV(const std::vector<uint8_t>& src, std::vector<uint8_t>& dst, int w, int h, int radius) {
+    const int diam = radius * 2 + 1;
+    const size_t stride = static_cast<size_t>(w) * 3;
+    for (int x = 0; x < w; ++x) {
+        int sumR = 0, sumG = 0, sumB = 0;
+        for (int i = -radius; i <= radius; ++i) {
+            int y = std::clamp(i, 0, h - 1);
+            const uint8_t* p = src.data() + static_cast<size_t>(y) * stride + x * 3;
+            sumR += p[0];
+            sumG += p[1];
+            sumB += p[2];
+        }
+        for (int y = 0; y < h; ++y) {
+            uint8_t* dp = dst.data() + static_cast<size_t>(y) * stride + x * 3;
+            dp[0] = static_cast<uint8_t>(sumR / diam);
+            dp[1] = static_cast<uint8_t>(sumG / diam);
+            dp[2] = static_cast<uint8_t>(sumB / diam);
+            int ySub = std::clamp(y - radius, 0, h - 1);
+            int yAdd = std::clamp(y + radius + 1, 0, h - 1);
+            const uint8_t* pSub = src.data() + static_cast<size_t>(ySub) * stride + x * 3;
+            const uint8_t* pAdd = src.data() + static_cast<size_t>(yAdd) * stride + x * 3;
+            sumR += pAdd[0] - pSub[0];
+            sumG += pAdd[1] - pSub[1];
+            sumB += pAdd[2] - pSub[2];
+        }
+    }
+}
+
+static inline float SdRoundedBox(float px, float py, float cx, float cy, float hw, float hh, float r) {
+    float qx = std::fabs(px - cx) - (hw - r);
+    float qy = std::fabs(py - cy) - (hh - r);
+    float ax = std::max(qx, 0.0f);
+    float ay = std::max(qy, 0.0f);
+    return std::sqrt(ax * ax + ay * ay) + std::min(std::max(qx, qy), 0.0f) - r;
+}
+
+static bool RenderLiquidGlassAndSaveDxt1(const std::vector<uint8_t>& rgb1280x720, const std::string& jpgPath) {
+    constexpr int dstW = 1280;
+    constexpr int dstH = 720;
+    if (rgb1280x720.size() != static_cast<size_t>(dstW) * dstH * 3) return false;
+
+    // 1) Base RGBA image with gentle readability vignette (keeps artwork vibrant)
+    std::vector<uint8_t> rgba(static_cast<size_t>(dstW) * dstH * 4);
+    for (int y = 0; y < dstH; ++y) {
+        const int shade = 240 - (y * 36) / dstH;
+        const uint8_t* srcRow = rgb1280x720.data() + static_cast<size_t>(y) * dstW * 3;
+        uint8_t* outRow = rgba.data() + static_cast<size_t>(y) * dstW * 4;
+        for (int x = 0; x < dstW; ++x) {
+            outRow[x * 4 + 0] = static_cast<uint8_t>((srcRow[x * 3 + 0] * shade) >> 8);
+            outRow[x * 4 + 1] = static_cast<uint8_t>((srcRow[x * 3 + 1] * shade) >> 8);
+            outRow[x * 4 + 2] = static_cast<uint8_t>((srcRow[x * 3 + 2] * shade) >> 8);
+            outRow[x * 4 + 3] = 255;
+        }
+    }
+
+    // 2) 3-pass separable box blur (smooth Gaussian frosted glass backdrop)
+    std::vector<uint8_t> blurA = rgb1280x720;
+    std::vector<uint8_t> blurB(rgb1280x720.size());
+    for (int pass = 0; pass < 3; ++pass) {
+        BoxBlurH(blurA, blurB, dstW, dstH, 12);
+        BoxBlurV(blurB, blurA, dstW, dstH, 12);
+    }
+
+    // 3) Composite Liquid Glass pills matching exact CardsNX-DynBg Home.nxtheme coordinates
+    struct GlassPill {
+        float cx, cy, hw, hh, r;
+    };
+    static constexpr GlassPill kPills[] = {
+        {   88.0f,  55.0f,  36.0f, 36.0f, 36.0f }, // Top-left profile circle
+        { 1097.0f,  54.0f, 141.0f, 24.0f, 24.0f }, // Top-right clock / Wi-Fi / battery
+        {  640.0f, 168.0f, 580.0f, 23.0f, 23.0f }, // Game title bar above cards
+        {  640.0f, 598.0f, 186.0f, 35.0f, 35.0f }, // Bottom 4-icon glass dock
+        {   88.0f, 681.0f,  54.0f, 22.0f, 22.0f }, // Bottom-left Switch icon
+        { 1080.0f, 681.0f, 166.0f, 22.0f, 22.0f }, // Bottom-right + Opcoes / A Iniciar
+    };
+
+    for (const auto& p : kPills) {
+        int x0 = std::max(0, static_cast<int>(p.cx - p.hw - 9.0f));
+        int x1 = std::min(dstW - 1, static_cast<int>(p.cx + p.hw + 9.0f));
+        int y0 = std::max(0, static_cast<int>(p.cy - p.hh - 9.0f));
+        int y1 = std::min(dstH - 1, static_cast<int>(p.cy + p.hh + 9.0f));
+
+        for (int y = y0; y <= y1; ++y) {
+            const float fy = static_cast<float>(y) + 0.5f;
+            const float vNorm = std::clamp((fy - (p.cy - p.hh)) / (2.0f * p.hh), 0.0f, 1.0f);
+            const uint8_t* bRow = blurA.data() + static_cast<size_t>(y) * dstW * 3;
+            uint8_t* oRow = rgba.data() + static_cast<size_t>(y) * dstW * 4;
+
+            for (int x = x0; x <= x1; ++x) {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float d = SdRoundedBox(fx, fy, p.cx, p.cy, p.hw, p.hh, p.r);
+                if (d > 7.5f) continue;
+
+                float r = static_cast<float>(oRow[x * 4 + 0]);
+                float g = static_cast<float>(oRow[x * 4 + 1]);
+                float b = static_cast<float>(oRow[x * 4 + 2]);
+
+                if (d > 0.6f) {
+                    // Soft floating drop shadow outside the glass pill
+                    float st = 1.0f - (d - 0.6f) / 6.9f;
+                    float sh = 1.0f - 0.30f * st * st;
+                    r *= sh;
+                    g *= sh;
+                    b *= sh;
+                } else {
+                    // Anti-aliased coverage for smooth rounded edge
+                    float cov = std::clamp(0.6f - d, 0.0f, 1.0f);
+
+                    // Frosted glass body: blurred wallpaper + dark translucent tint + top specular sheen
+                    float br = static_cast<float>(bRow[x * 3 + 0]);
+                    float bg = static_cast<float>(bRow[x * 3 + 1]);
+                    float bb = static_cast<float>(bRow[x * 3 + 2]);
+
+                    // Mix 56% blurred backdrop + 44% cool dark glass tint (12, 18, 32)
+                    float gr = br * 0.56f + 12.0f * 0.44f;
+                    float gg = bg * 0.56f + 18.0f * 0.44f;
+                    float gb = bb * 0.56f + 32.0f * 0.44f;
+
+                    // Subtle top-to-bottom glass reflection sheen
+                    float sheen = (1.0f - vNorm) * (1.0f - vNorm) * 28.0f;
+                    gr = std::min(255.0f, gr + sheen);
+                    gg = std::min(255.0f, gg + sheen * 1.06f);
+                    gb = std::min(255.0f, gb + sheen * 1.15f);
+
+                    // Bright directional Liquid Glass rim border ([-1.8 .. +0.6])
+                    if (d > -1.9f) {
+                        float rimFactor = 1.0f - std::fabs(d + 0.55f) / 1.35f;
+                        rimFactor = std::clamp(rimFactor, 0.0f, 1.0f);
+                        float rimAlpha = rimFactor * (0.48f - 0.22f * vNorm);
+                        gr = gr * (1.0f - rimAlpha) + 245.0f * rimAlpha;
+                        gg = gg * (1.0f - rimAlpha) + 250.0f * rimAlpha;
+                        gb = gb * (1.0f - rimAlpha) + 255.0f * rimAlpha;
+                    }
+
+                    r = r * (1.0f - cov) + gr * cov;
+                    g = g * (1.0f - cov) + gg * cov;
+                    b = b * (1.0f - cov) + gb * cov;
+                }
+
+                oRow[x * 4 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(r + 0.5f), 0, 255));
+                oRow[x * 4 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(g + 0.5f), 0, 255));
+                oRow[x * 4 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(b + 0.5f), 0, 255));
+            }
+        }
+    }
+
+    // 4) Encode 1280x720 DXT1 (460,800 bytes)
+    std::vector<uint8_t> dxt1(static_cast<size_t>((dstW / 4) * (dstH / 4) * 8));
+    dynbg::img::EncodeDxt1(rgba.data(), dstW, dstH, dxt1.data());
+
+    std::string dxtPath = jpgPath;
+    if (dxtPath.size() > 4 && dxtPath.substr(dxtPath.size() - 4) == ".jpg")
+        dxtPath = dxtPath.substr(0, dxtPath.size() - 4) + ".dxt1";
+    else
+        dxtPath += ".dxt1";
+
+    FILE* df = std::fopen(dxtPath.c_str(), "wb");
+    if (!df) return false;
+    bool ok = std::fwrite(dxt1.data(), 1, dxt1.size(), df) == dxt1.size();
+    std::fclose(df);
+    return ok;
+}
+
+static bool ReapplyGlassFromJpg(const std::string& jpgPath) {
+    std::ifstream in(jpgPath, std::ios::binary);
+    if (!in) return false;
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (data.empty()) return false;
+
+    int w = 0, h = 0, ch = 0;
+    stbi_uc* src = stbi_load_from_memory(
+        reinterpret_cast<const stbi_uc*>(data.data()),
+        static_cast<int>(data.size()), &w, &h, &ch, 3);
+    if (!src || w <= 0 || h <= 0) {
+        if (src) stbi_image_free(src);
+        return false;
+    }
+
+    constexpr int dstW = 1280;
+    constexpr int dstH = 720;
+    std::vector<uint8_t> rgb(static_cast<size_t>(dstW) * dstH * 3);
+    if (w == dstW && h == dstH) {
+        std::memcpy(rgb.data(), src, rgb.size());
+    } else {
+        for (int y = 0; y < dstH; ++y) {
+            int sy = (y * h) / dstH;
+            for (int x = 0; x < dstW; ++x) {
+                int sx = (x * w) / dstW;
+                std::memcpy(&rgb[(static_cast<size_t>(y) * dstW + x) * 3],
+                            &src[(static_cast<size_t>(sy) * w + sx) * 3], 3);
+            }
+        }
+    }
+    stbi_image_free(src);
+    return RenderLiquidGlassAndSaveDxt1(rgb, jpgPath);
+}
+
 static bool DecodeScaleAndSaveBg(const std::string& imgBytes, const std::string& jpgPath) {
     int srcW = 0, srcH = 0, ch = 0;
     stbi_uc* src = stbi_load_from_memory(
@@ -542,33 +765,8 @@ static bool DecodeScaleAndSaveBg(const std::string& imgBytes, const std::string&
     jpeg_destroy_compress(&cinfo);
     std::fclose(fp);
 
-    // 2) Pre-encode 1280x720 DXT1 (460,800 bytes) with subtle readability vignette
-    std::vector<uint8_t> rgba(static_cast<size_t>(dstW) * dstH * 4);
-    for (int y = 0; y < dstH; ++y) {
-        const int shade = 220 - (y * 76) / dstH;
-        const uint8_t* srcRow = dst.data() + static_cast<size_t>(y) * dstW * 3;
-        uint8_t* outRow = rgba.data() + static_cast<size_t>(y) * dstW * 4;
-        for (int x = 0; x < dstW; ++x) {
-            outRow[x * 4 + 0] = static_cast<uint8_t>((srcRow[x * 3 + 0] * shade) >> 8);
-            outRow[x * 4 + 1] = static_cast<uint8_t>((srcRow[x * 3 + 1] * shade) >> 8);
-            outRow[x * 4 + 2] = static_cast<uint8_t>((srcRow[x * 3 + 2] * shade) >> 8);
-            outRow[x * 4 + 3] = 255;
-        }
-    }
-    std::vector<uint8_t> dxt1(static_cast<size_t>((dstW / 4) * (dstH / 4) * 8));
-    dynbg::img::EncodeDxt1(rgba.data(), dstW, dstH, dxt1.data());
-
-    std::string dxtPath = jpgPath;
-    if (dxtPath.size() > 4 && dxtPath.substr(dxtPath.size() - 4) == ".jpg")
-        dxtPath = dxtPath.substr(0, dxtPath.size() - 4) + ".dxt1";
-    else
-        dxtPath += ".dxt1";
-
-    if (FILE* df = std::fopen(dxtPath.c_str(), "wb")) {
-        std::fwrite(dxt1.data(), 1, dxt1.size(), df);
-        std::fclose(df);
-    }
-    return true;
+    // 2) Pre-encode 1280x720 DXT1 (460,800 bytes) with frosted Liquid Glass UI pills
+    return RenderLiquidGlassAndSaveDxt1(dst, jpgPath);
 }
 
 // ============================================================================
@@ -998,8 +1196,8 @@ int main(int, char**) {
 
             // Footer
             ui.fillRect(0, 660, kWinW, 60, kPanel);
-            ui.drawText(28, 680, 18, kText,
-                "(A) Escolher fundo   (X) Auto-Fill   (Y) Chave SGDB   (-) Remover   (ZL) Atualizar GitHub   (+) Sair");
+            ui.drawText(20, 681, 17, kText,
+                "(A) Fundo  (X) Auto-Fill  (Y) Chave  (-) Apagar  (ZR) Aplicar Glass  (ZL) Atualizar  (+) Sair");
         } else {
             ui.fillRect(24, 80, kWinW - 48, 566, kPanel);
             std::string title = "SteamGridDB Heroes: \"" + pickerQuery + "\" ("
@@ -1079,6 +1277,24 @@ int main(int, char**) {
                 statusMsg = "A verificar atualizacao no GitHub (" + std::string(kRepoSlug) + ")...";
                 renderFrame();
                 statusMsg = RunGitHubAutoUpdate();
+            }
+
+            if (down & HidNpadButton_ZR) {
+                int updated = 0, failed = 0;
+                for (size_t i = 0; i < games.size(); ++i) {
+                    if (!games[i].hasBg) continue;
+                    statusMsg = "A aplicar efeito Liquid Glass (" + std::to_string(updated + 1) + "): " + games[i].name;
+                    renderFrame();
+                    if (ReapplyGlassFromJpg(BgPathFor(games[i].tidHex)))
+                        ++updated;
+                    else
+                        ++failed;
+                }
+                if (updated == 0 && failed == 0)
+                    statusMsg = "Ainda nao tens fundos guardados para aplicar Liquid Glass.";
+                else
+                    statusMsg = "Liquid Glass aplicado em " + std::to_string(updated) + " fundo(s)!"
+                              + (failed > 0 ? " (" + std::to_string(failed) + " sem .jpg)" : "");
             }
 
             if ((down & HidNpadButton_A) && !games.empty()) {
