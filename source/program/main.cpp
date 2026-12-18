@@ -232,10 +232,14 @@ void* ExtractWritable1280x720Dxt1(void* bgPane) {
     return nullptr;
 }
 
-void OnAnyLayoutBuilt(void* layoutPtr) {
-    if (!layoutPtr) return;
+void OnAnyLayoutBuilt(void* wrapperPtr) {
+    if (!wrapperPtr) return;
+    // Verified from 0x5DB7D0..0x5DB808:
+    //   0xBE3A00 takes wrapperPtr; Layout* is at *(wrapperPtr + 0xA0), rootPane is at *(Layout* + 0x18)
+    void* layoutPtr = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(wrapperPtr) + 0xA0);
+    if (reinterpret_cast<uintptr_t>(layoutPtr) < 0x10000000ull) return;
     void* rootPane = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(layoutPtr) + 0x18);
-    if (!rootPane) return;
+    if (reinterpret_cast<uintptr_t>(rootPane) < 0x10000000ull) return;
 
     const uintptr_t base = exl::util::modules::GetTargetStart();
     auto findPane = reinterpret_cast<FindPaneFn>(base + kOffFindPaneByName);
