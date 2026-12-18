@@ -47,8 +47,9 @@
 
 static constexpr int kWinW = 1280;
 static constexpr int kWinH = 720;
-static constexpr const char* kCfgDir    = "sdmc:/config/qlaunch-dynbg";
-static constexpr const char* kImportDir = "sdmc:/config/qlaunch-dynbg/Import";
+static constexpr const char* kCfgDir     = "sdmc:/config/qlaunch-dynbg";
+static constexpr const char* kImportDir  = "sdmc:/config/qlaunch-dynbg/Import";
+static constexpr const char* kLockLogo   = "sdmc:/config/qlaunch-dynbg/lock_logo.png";
 static constexpr const char* kKeyPath   = "sdmc:/config/qlaunch-dynbg/sgdb_key.txt";
 static constexpr const char* kLogPath   = "sdmc:/config/qlaunch-dynbg/manager.log";
 static constexpr const char* kRepoSlug  = "emit2show/qlaunch-dynbg";
@@ -943,8 +944,49 @@ static void DrawWordmarkTextRgba(std::vector<uint8_t>& rgba, int dstW, int dstH,
 }
 
 static void DrawCenteredSwitchLogo(std::vector<uint8_t>& rgba, int dstW, int dstH, float /*cx*/, float cy) {
-    // Authentic horizontal Nintendo Switch lockscreen lockup: [Joy-Con]  NINTENDO / SWITCH
-    const float iconCx = g_sharedFont ? 404.0f : 640.0f;
+    // If user placed a custom transparent PNG at sdmc:/config/qlaunch-dynbg/lock_logo.png, composite it cleanly!
+    ImageRGBA customLogo;
+    if (FileExists(kLockLogo) && DecodeImageFile(kLockLogo, customLogo) && customLogo.w > 0 && customLogo.h > 0) {
+        const float maxW = 680.0f;
+        const float maxH = 210.0f;
+        const float sc = std::min(maxW / customLogo.w, maxH / customLogo.h);
+        const int tw = std::max(1, static_cast<int>(customLogo.w * sc + 0.5f));
+        const int th = std::max(1, static_cast<int>(customLogo.h * sc + 0.5f));
+        const int ox = (dstW - tw) / 2;
+        const int oy = static_cast<int>(cy) - th / 2;
+
+        for (int y = 0; y < th; ++y) {
+            int dy = oy + y;
+            if (dy < 0 || dy >= dstH) continue;
+            int sy = (y * customLogo.h) / th;
+            const uint8_t* sr = customLogo.px.data() + static_cast<size_t>(sy) * customLogo.w * 4;
+            uint8_t* dr = rgba.data() + static_cast<size_t>(dy) * dstW * 4;
+            for (int x = 0; x < tw; ++x) {
+                int dx = ox + x;
+                if (dx < 0 || dx >= dstW) continue;
+                int sx = (x * customLogo.w) / tw;
+                uint8_t a = sr[sx * 4 + 3];
+                if (a == 0) continue;
+                float af = a / 255.0f;
+                // Soft drop shadow behind logo
+                if (dy + 4 < dstH && dx + 2 < dstW) {
+                    uint8_t* sh = rgba.data() + (static_cast<size_t>(dy + 4) * dstW + (dx + 2)) * 4;
+                    float sa = af * 0.35f;
+                    sh[0] = static_cast<uint8_t>(sh[0] * (1.0f - sa));
+                    sh[1] = static_cast<uint8_t>(sh[1] * (1.0f - sa));
+                    sh[2] = static_cast<uint8_t>(sh[2] * (1.0f - sa));
+                }
+                float inv = 1.0f - af;
+                dr[dx * 4 + 0] = static_cast<uint8_t>(dr[dx * 4 + 0] * inv + sr[sx * 4 + 0] * af);
+                dr[dx * 4 + 1] = static_cast<uint8_t>(dr[dx * 4 + 1] * inv + sr[sx * 4 + 1] * af);
+                dr[dx * 4 + 2] = static_cast<uint8_t>(dr[dx * 4 + 2] * inv + sr[sx * 4 + 2] * af);
+            }
+        }
+        return;
+    }
+
+    // Built-in crisp horizontal lockup: [Asymmetric Joy-Con]  NINTENDO / SWITCH
+    const float iconCx = g_sharedFont ? 388.0f : 640.0f;
     const float lx = iconCx - 37.0f;
     const float rx = iconCx + 37.0f;
     int x0 = std::max(0, static_cast<int>(iconCx - 90.0f));
