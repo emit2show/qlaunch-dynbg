@@ -11,7 +11,6 @@ constexpr ptrdiff_t kOffRtldModuleTypeCheck = 0x0000088C; // CMP W8, #3 (X2=memi
 constexpr ptrdiff_t kOffMemPoolSetFlags     = 0x001433F8; // LDR X9, [X9] right before BLR nvnMemoryPoolBuilderSetFlags(X0, W1)
 constexpr ptrdiff_t kOffRdtBaseAfterBuild   = 0x005DB808; // LDR X0, [X19, #0x18] (X19=RdtBase nn::ui2d::Layout*)
 constexpr ptrdiff_t kOffBindIconWithItem    = 0x005E6C78; // MOV X0, X19 (X19=RdtBtnIconGame*, *(u64*)X20=appId)
-constexpr ptrdiff_t kOffPerFrameIconTick    = 0x005E6CC0; // runs ONLY while Home Menu is actively rendering
 constexpr ptrdiff_t kOffSeGameIconScroll    = 0x005F23FC; // CMP W1, #12 (W1=focused icon slot 0..11)
 constexpr ptrdiff_t kOffFindPaneByName      = 0x00BE4B70; // nn::ui2d::Pane::FindPaneByName(rootPane, name)
 constexpr ptrdiff_t kOffPictureGetMaterial  = 0x001CDC70; // nn::ui2d::Picture::GetMaterial(pic)
@@ -78,9 +77,7 @@ int   g_bgH = 0;
 int   g_bgFmt = 0;
 bool  g_showingCustom = false;
 
-u64 g_wantedTid = 0;
 u64 g_loadedTid = 0;
-int g_debounceFrames = 0;
 
 struct TileEntry {
     uintptr_t tile;
@@ -164,6 +161,17 @@ bool TryStreamGameDxt1ToGpu(u64 tid) {
         flushTx(g_bgTex, nullptr, &full);
     }
     return ok;
+}
+
+void ApplyBackgroundForTid(u64 tid) {
+    if (!g_bgTex || tid == 0 || tid == g_loadedTid) return;
+    g_loadedTid = tid;
+    if (TryStreamGameDxt1ToGpu(tid)) {
+        g_showingCustom = true;
+    } else if (g_showingCustom) {
+        UploadDefaultGradientToGpu();
+        g_showingCustom = false;
+    }
 }
 
 void RecordTile(uintptr_t tile, u64 appId) {
@@ -287,7 +295,9 @@ HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
             g_bgTex = nvnTex;
             g_loadedTid = 0;
             g_showingCustom = false;
-            g_debounceFrames = 4;
+            const s32 initSlot = (g_lastFocusedSlot >= 0) ? g_lastFocusedSlot : 0;
+            const u64 initTid = LookupSlot(initSlot);
+            if (initTid != 0) ApplyBackgroundForTid(initTid);
         } else {
             g_bgTex = nullptr;
         }
@@ -304,14 +314,15 @@ HOOK_DEFINE_INLINE(HookBindIconWithItem) {
         const u64 appId = *reinterpret_cast<const u64*>(item);
         RecordTile(tile, appId);
 
-        if (g_lastFocusedSlot < 0 && tile == g_baseTile && appId != 0) {
-            g_wantedTid = appId;
-            g_debounceFrames = 4;
+        const s32 activeSlot = (g_lastFocusedSlot >= 0) ? g_lastFocusedSlot : 0;
+        if (g_baseTile != 0 && tile == g_baseTile + static_cast<uintptr_t>(activeSlot) * 0x9F0u && appId != 0) {
+            ApplyBackgroundForTid(appId);
         }
     }
 };
 
 // Hook 3: SeGameIconScroll — fires on left/right navigation with focused slot in W1 (0..11)
+// Swap immediately (~3 ms) so background is always 100% locked to the currently focused card!
 HOOK_DEFINE_INLINE(HookFocusScroll) {
     static void Callback(exl::hook::InlineCtx* ctx) {
         const s32 slot = static_cast<s32>(ctx->W[1]);
@@ -319,36 +330,9 @@ HOOK_DEFINE_INLINE(HookFocusScroll) {
         if (slot != g_lastFocusedSlot) {
             g_lastFocusedSlot = slot;
             const u64 appId = LookupSlot(slot);
-            if (appId != 0 && appId != g_wantedTid) {
-                g_wantedTid = appId;
-                g_debounceFrames = 6;
+            if (appId != 0) {
+                ApplyBackgroundForTid(appId);
             }
-        }
-    }
-};
-
-// Hook 4: Main UI thread per-frame tick — 0 threads, 0 persistent IPC handles, 25 KiB strip streaming
-HOOK_DEFINE_INLINE(HookMainThreadUpload) {
-    static void Callback(exl::hook::InlineCtx*) {
-        if (!g_bgTex || g_wantedTid == 0 || g_wantedTid == g_loadedTid) return;
-        if (g_debounceFrames > 0) {
-            --g_debounceFrames;
-            return;
-        }
-
-        const u64 tid = g_wantedTid;
-        g_loadedTid = tid;
-
-        static bool s_loggedFirstSwap = false;
-        if (TryStreamGameDxt1ToGpu(tid)) {
-            g_showingCustom = true;
-            if (!s_loggedFirstSwap) {
-                s_loggedFirstSwap = true;
-                dynbg::sd::LogLine("[DYNBG] FIRST SWAP OK tid=%016llX", static_cast<unsigned long long>(tid));
-            }
-        } else if (g_showingCustom) {
-            UploadDefaultGradientToGpu();
-            g_showingCustom = false;
         }
     }
 };
@@ -363,7 +347,6 @@ extern "C" void exl_main(void* x0, void* x1) {
     HookRdtBaseBuild::InstallAtOffset(kOffRdtBaseAfterBuild);
     HookBindIconWithItem::InstallAtOffset(kOffBindIconWithItem);
     HookFocusScroll::InstallAtOffset(kOffSeGameIconScroll);
-    HookMainThreadUpload::InstallAtOffset(kOffPerFrameIconTick);
 
     exl::hook::CallTargetEntrypoint(x0, x1);
 }
