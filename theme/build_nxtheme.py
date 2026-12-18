@@ -150,20 +150,20 @@ def make_home_layout_json() -> bytes:
             "Size": {"X": card_pitch, "Y": 324.0},
         })
 
-    # Compact "All Software" (4 squares) button right above card #5 at the right end of the title bar (screen ~1188, 274)
+    # "All Software" button cleanly back at the end of the 12-game list (right after N_Icon_11)
     icon_slot_patches.append({
         "PaneName": "N_Icon_12",
-        "Position": {"X": 548.0, "Y": 200.0, "Z": 0.0},
-        "Size": {"X": 64.0, "Y": 64.0},
+        "Position": {"X": start_x + 12 * card_pitch, "Y": 0.0, "Z": 0.0},
+        "Size": {"X": 214.0, "Y": 244.0},
     })
 
     round_20 = [{"PropName": "S_RoundRadius", "PropValues": ["20"], "type": 2}]
 
     layout = {
-        "PatchName": "CardsNX Clean Dark Layout",
+        "PatchName": "CardsNX Minimal Clean Layout",
         "AuthorName": "emit2show",
         "TargetName": "ResidentMenu.szs",
-        "ID": "cardsnx_dynbg_v4",
+        "ID": "cardsnx_dynbg_v5",
         "HideOnlineBtn": True,
         "TargetFirmware": 2000,
         "Files": [
@@ -171,18 +171,12 @@ def make_home_layout_json() -> bytes:
                 "FileName": "blyt/RdtBase.bflyt",
                 "Patches": [
                     # Lowered game card row (screen_y center = 474, cards span 312..636) -> wide-open wallpaper at top!
-                    {"PaneName": "N_ScrollArea",   "Position": {"X": 0.0, "Y": -114.0, "Z": 0.0}, "Size": {"X": 1320.0, "Y": 520.0}},
-                    {"PaneName": "N_ScrollWindow", "Position": {"X": 0.0, "Y": -114.0, "Z": 0.0}, "Size": {"X": 1180.0, "Y": 520.0}},
+                    {"PaneName": "N_ScrollArea",   "Position": {"X": 0.0, "Y": -114.0, "Z": 0.0}, "Size": {"X": 1320.0, "Y": 440.0}},
+                    {"PaneName": "N_ScrollWindow", "Position": {"X": 0.0, "Y": -114.0, "Z": 0.0}, "Size": {"X": 1180.0, "Y": 440.0}},
                     {"PaneName": "N_GameRoot",     "Position": {"X": 0.0, "Y": -114.0, "Z": 0.0}},
                     *icon_slot_patches,
 
-                    # Compact All Apps 4-square button at top-right above cards
-                    {"PaneName": "L_BtnFlc", "Position": {"X": 0.0, "Y": 0.0, "Z": 0.0}, "Scale": {"X": 0.34, "Y": 0.34}},
-
-                    # Lock the game title balloon cleanly to the LEFT side!
-                    {"PaneName": "N_Balloon", "Position": {"X": -304.0, "Y": 0.0, "Z": 0.0}, "Size": {"X": 544.0, "Y": 720.0}},
-
-                    # Top-left unified icon bar: Profile (x=88) + Album (x=156) + Controllers (x=224) + Settings (x=292)
+                    # Top-left unified icon bar: Profile (x=88) + Album (x=158) + Controllers (x=228) + Settings (x=298)
                     # Sleep button (L_BtnPow) removed as requested!
                     {"PaneName": "N_System",   "Position": {"X": 0.0, "Y": 306.0, "Z": 0.0}},
                     {"PaneName": "L_BtnLR",    **hidden},
@@ -523,23 +517,11 @@ def main() -> None:
     out_dir = os.path.dirname(arg) if arg.endswith(".nxtheme") else arg
     os.makedirs(out_dir, exist_ok=True)
 
-    home_pills = [
-        (193.0,  54.0, 145.0,  34.0, 34.0),  # Top-left unified bar: Profile + Album + Controllers + Settings
-        (1097.0, 54.0, 141.0,  24.0, 24.0),  # Top-right clock / Wi-Fi / battery
-        (640.0, 274.0, 580.0,  22.0, 22.0),  # Title (left) + compact All Apps button (right) right above cards
-        (88.0,  681.0,  54.0,  20.0, 20.0),  # Bottom-left Switch icon
-        (1080.0, 681.0, 166.0, 20.0, 20.0),  # Bottom-right + Options / A Start
-    ]
-    lock_pills = [
-        (1097.0, 54.0, 141.0,  24.0, 24.0),
-        (640.0, 636.0, 240.0,  26.0, 26.0),
-    ]
-
-    # 1. Home.nxtheme
+    # 1. Home.nxtheme (pure clean dark fallback — zero glass/pills!)
     write_nxtheme(
         os.path.join(out_dir, "Home.nxtheme"),
-        make_info_json("CardsNX Clean Dark (Home)", "12 rounded 2:3 cards + left title + top-right All Apps + no footer line", "home"),
-        make_dxt1_dds(1280, 720, pills=home_pills),
+        make_info_json("CardsNX Clean Minimal (Home)", "12 rounded 2:3 cards + top-left icons + All Apps at end + no footer line", "home"),
+        make_dxt1_dds(1280, 720),
         layout=make_home_layout_json(),
         common=make_common_layout_json(),
     )
@@ -547,8 +529,8 @@ def main() -> None:
     # 2. Lockscreen.nxtheme
     write_nxtheme(
         os.path.join(out_dir, "Lockscreen.nxtheme"),
-        make_info_json("CardsNX Clean Dark (Lockscreen)", "No News + centered Switch logo + dynamic 20% blur last game", "lock"),
-        make_dxt1_dds(1280, 720, pills=lock_pills, with_switch_logo=True),
+        make_info_json("CardsNX Clean Minimal (Lockscreen)", "No News + centered Switch logo + dynamic 20% blur last game", "lock"),
+        make_dxt1_dds(1280, 720, with_switch_logo=True),
         layout=make_lockscreen_layout_json(),
     )
 

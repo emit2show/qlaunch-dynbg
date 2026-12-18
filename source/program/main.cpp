@@ -12,6 +12,7 @@ constexpr ptrdiff_t kOffMemPoolSetFlags     = 0x001433F8; // LDR X9, [X9] right 
 constexpr ptrdiff_t kOffRdtBaseAfterBuild   = 0x005DB808; // LDR X0, [X19, #0x18] (X19=RdtBase nn::ui2d::Layout*)
 constexpr ptrdiff_t kOffEntMainAfterBuild   = 0x0050AC54; // LDR X2, [X19, #0x1A20] (EntMain wrapperPtr right after BL 0xBE3A00)
 constexpr ptrdiff_t kOffSetBgAfterBuild     = 0x0060BB5C; // LDR X0, [X19, #0xB50]  (Set BaseBg wrapperPtr right after BL 0xBE3A00)
+constexpr ptrdiff_t kOffFramePresent        = 0x003DB6E0; // LDR X8, [X8] right before BLR nvnQueuePresentTexture (60 FPS main thread!)
 constexpr ptrdiff_t kOffOnTileFocused       = 0x005E19B0; // STR X8, [X0, #0xA0] (X23=focused RdtBtnIconGame*, X8=focused appId!)
 constexpr ptrdiff_t kOffBindIconWithItem    = 0x005E6C78; // MOV X0, X19 (X19=RdtBtnIconGame*, *(u64*)X20=appId)
 constexpr ptrdiff_t kOffFindPaneByName      = 0x00BE4B70; // nn::ui2d::Pane::FindPaneByName(rootPane, name)
@@ -74,6 +75,7 @@ constexpr size_t kDxt1TotalBytes = static_cast<size_t>((kDxtW / 4) * (kDxtH / 4)
 alignas(64) uint8_t g_stripBuf[kStripBytes];
 
 void* g_bgTex = nullptr;
+void* g_bgPane = nullptr; // exelixBG nn::ui2d::Pane* (m_Alpha at +0x5A!)
 int   g_bgW = 0;
 int   g_bgH = 0;
 int   g_bgFmt = 0;
@@ -81,6 +83,27 @@ bool  g_showingCustom = false;
 
 u64 g_loadedTid = 0;
 u64 g_lastTid = 0;
+
+// 2.0-second debounce + smooth 60 FPS GPU alpha fade (0 extra RAM, 0 threads!)
+static inline u64 ReadSystemTick() {
+    u64 v = 0;
+    asm volatile("mrs %0, cntpct_el0" : "=r"(v));
+    return v;
+}
+constexpr u64 kDelayTicks = 2ULL * 19200000ULL; // Switch CNTPCT_EL0 = 19.2 MHz -> exact 2.0s
+enum FadeState : int { kFadeIdle = 0, kFadeOut = 1, kFadeIn = 2 };
+u64 g_pendingTid = 0;
+u64 g_pendingStartTick = 0;
+u64 g_loadingTid = 0;
+int g_fadeState = kFadeIdle;
+int g_fadeAlpha = 255;
+
+static inline void SetBgPaneAlpha(int a) {
+    if (!g_bgPane) return;
+    if (a < 0) a = 0;
+    if (a > 255) a = 255;
+    *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(g_bgPane) + 0x5A) = static_cast<uint8_t>(a);
+}
 
 struct TileEntry {
     uintptr_t tile;
@@ -171,15 +194,60 @@ bool TryStreamGameDxt1ToGpu(u64 tid) {
     return TryStreamFileToTex(g_bgTex, path);
 }
 
-void ApplyBackgroundForTid(u64 tid) {
-    if (tid != 0) g_lastTid = tid;
-    if (!g_bgTex || tid == 0 || tid == g_loadedTid) return;
+void ScheduleBackgroundForTid(u64 tid) {
+    if (tid == 0) return;
+    g_lastTid = tid;
+    if (tid == g_pendingTid) return;
+    g_pendingTid = tid;
+    g_pendingStartTick = ReadSystemTick();
+}
+
+void LoadBackgroundNow(u64 tid) {
+    if (!g_bgTex || tid == 0) return;
     g_loadedTid = tid;
     if (TryStreamGameDxt1ToGpu(tid)) {
         g_showingCustom = true;
     } else if (g_showingCustom) {
         UploadDefaultGradientToGpu();
         g_showingCustom = false;
+    }
+}
+
+void TickDelayedFade() {
+    if (!g_bgTex || !g_bgPane) return;
+
+    if (g_fadeState == kFadeOut) {
+        g_fadeAlpha -= 24;
+        if (g_fadeAlpha <= 0) {
+            g_fadeAlpha = 0;
+            SetBgPaneAlpha(0);
+            LoadBackgroundNow(g_loadingTid);
+            g_fadeState = kFadeIn;
+        } else {
+            SetBgPaneAlpha(g_fadeAlpha);
+        }
+        return;
+    }
+
+    if (g_fadeState == kFadeIn) {
+        g_fadeAlpha += 14;
+        if (g_fadeAlpha >= 255) {
+            g_fadeAlpha = 255;
+            SetBgPaneAlpha(255);
+            g_fadeState = kFadeIdle;
+        } else {
+            SetBgPaneAlpha(g_fadeAlpha);
+        }
+        return;
+    }
+
+    // Idle: wait until focused game has been stationary for 2.0 seconds
+    if (g_pendingTid != 0 && g_pendingTid != g_loadedTid) {
+        const u64 now = ReadSystemTick();
+        if (now - g_pendingStartTick >= kDelayTicks) {
+            g_loadingTid = g_pendingTid;
+            g_fadeState = kFadeOut;
+        }
     }
 }
 
@@ -355,13 +423,19 @@ HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
             g_bgH = h;
             g_bgFmt = fmt;
             g_bgTex = nvnTex;
+            g_bgPane = bgPane;
             g_loadedTid = 0;
+            g_pendingTid = 0;
+            g_fadeState = kFadeIdle;
+            g_fadeAlpha = 255;
+            SetBgPaneAlpha(255);
             g_showingCustom = false;
             const uintptr_t initTile = (g_lastFocusedTile != 0) ? g_lastFocusedTile : g_baseTile;
             const u64 initTid = LookupTile(initTile);
-            if (initTid != 0) ApplyBackgroundForTid(initTid);
+            if (initTid != 0) ScheduleBackgroundForTid(initTid);
         } else {
             g_bgTex = nullptr;
+            g_bgPane = nullptr;
         }
     }
 };
@@ -378,7 +452,7 @@ HOOK_DEFINE_INLINE(HookBindIconWithItem) {
 
         const uintptr_t activeTile = (g_lastFocusedTile != 0) ? g_lastFocusedTile : g_baseTile;
         if (tile == activeTile && appId != 0) {
-            ApplyBackgroundForTid(appId);
+            ScheduleBackgroundForTid(appId);
         }
     }
 };
@@ -391,8 +465,15 @@ HOOK_DEFINE_INLINE(HookOnTileFocused) {
         const u64 appId = static_cast<u64>(ctx->X[8]);
         if (tile != 0) g_lastFocusedTile = tile;
         if (appId != 0) {
-            ApplyBackgroundForTid(appId);
+            ScheduleBackgroundForTid(appId);
         }
+    }
+};
+
+// Hook 3b: Per-frame 60 FPS Present tick (0x003DB6E0) — runs 2s debounce & smooth fade-out/in!
+HOOK_DEFINE_INLINE(HookFramePresent) {
+    static void Callback(exl::hook::InlineCtx*) {
+        TickDelayedFade();
     }
 };
 
@@ -428,6 +509,7 @@ extern "C" void exl_main(void* x0, void* x1) {
     HookSetBgBuild::InstallAtOffset(kOffSetBgAfterBuild);
     HookBindIconWithItem::InstallAtOffset(kOffBindIconWithItem);
     HookOnTileFocused::InstallAtOffset(kOffOnTileFocused);
+    HookFramePresent::InstallAtOffset(kOffFramePresent);
 
     exl::hook::CallTargetEntrypoint(x0, x1);
 }
