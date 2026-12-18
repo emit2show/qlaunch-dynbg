@@ -50,6 +50,7 @@ static constexpr int kWinH = 720;
 static constexpr const char* kCfgDir     = "sdmc:/config/qlaunch-dynbg";
 static constexpr const char* kImportDir  = "sdmc:/config/qlaunch-dynbg/Import";
 static constexpr const char* kLockLogo   = "sdmc:/config/qlaunch-dynbg/lock_logo.png";
+static constexpr const char* kCfgPath    = "sdmc:/config/qlaunch-dynbg/settings.txt";
 static constexpr const char* kKeyPath   = "sdmc:/config/qlaunch-dynbg/sgdb_key.txt";
 static constexpr const char* kLogPath   = "sdmc:/config/qlaunch-dynbg/manager.log";
 static constexpr const char* kRepoSlug  = "emit2show/qlaunch-dynbg";
@@ -1045,6 +1046,56 @@ static bool WriteRgbaAsDxt1(const std::vector<uint8_t>& rgba, int dstW, int dstH
     return ok;
 }
 
+struct BlurConfig {
+    int homeBlurPct = 0;   // 0..100 (0 = desligado)
+    int lockBlurPct = 20;  // 0..100 (0 = desligado)
+    int setBlurPct  = 50;  // 0..100 (0 = desligado)
+    bool lockLogo   = true;
+};
+
+static BlurConfig g_blurCfg{};
+
+static BlurConfig LoadBlurConfig() {
+    BlurConfig c{};
+    std::ifstream in(kCfgPath);
+    if (!in) return c;
+    std::string line;
+    while (std::getline(in, line)) {
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        int iv = std::atoi(v.c_str());
+        if (k == "home_blur") c.homeBlurPct = std::clamp((iv / 10) * 10, 0, 100);
+        else if (k == "lock_blur") c.lockBlurPct = std::clamp((iv / 10) * 10, 0, 100);
+        else if (k == "set_blur") c.setBlurPct = std::clamp((iv / 10) * 10, 0, 100);
+        else if (k == "lock_logo") c.lockLogo = (iv != 0);
+    }
+    return c;
+}
+
+static void SaveBlurConfig(const BlurConfig& c) {
+    EnsureDirs(kCfgDir);
+    std::ofstream out(kCfgPath, std::ios::trunc);
+    if (!out) return;
+    out << "home_blur=" << c.homeBlurPct << "\n";
+    out << "lock_blur=" << c.lockBlurPct << "\n";
+    out << "set_blur="  << c.setBlurPct  << "\n";
+    out << "lock_logo=" << (c.lockLogo ? 1 : 0) << "\n";
+}
+
+static std::vector<uint8_t> MakeBlurredRgb(const std::vector<uint8_t>& src, int w, int h, int blurPct) {
+    std::vector<uint8_t> a = src;
+    if (blurPct <= 0) return a;
+    int radius = std::max(1, (blurPct * 30 + 50) / 100);
+    std::vector<uint8_t> b(src.size());
+    for (int pass = 0; pass < 3; ++pass) {
+        BoxBlurH(a, b, w, h, radius);
+        BoxBlurV(b, a, w, h, radius);
+    }
+    return a;
+}
+
 static bool RenderAllVariantsAndSaveDxt1(const std::vector<uint8_t>& rgb1280x720, const std::string& jpgPath) {
     constexpr int dstW = kWinW;
     constexpr int dstH = kWinH;
@@ -1055,13 +1106,13 @@ static bool RenderAllVariantsAndSaveDxt1(const std::vector<uint8_t>& rgb1280x720
         basePath = basePath.substr(0, basePath.size() - 4);
 
     // ------------------------------------------------------------------
-    // 1) HOME MENU (<TITLEID>.dxt1):
-    //    Pure clean 1280x720 wallpaper (zero glass/pill effects!)
+    // 1) HOME MENU (<TITLEID>.dxt1) — optional homeBlurPct (default 0%)
     // ------------------------------------------------------------------
+    std::vector<uint8_t> homeRgb = MakeBlurredRgb(rgb1280x720, dstW, dstH, g_blurCfg.homeBlurPct);
     std::vector<uint8_t> rgba(static_cast<size_t>(dstW) * dstH * 4);
     for (int y = 0; y < dstH; ++y) {
         const int shade = 236 - (y * 32) / dstH;
-        const uint8_t* srcRow = rgb1280x720.data() + static_cast<size_t>(y) * dstW * 3;
+        const uint8_t* srcRow = homeRgb.data() + static_cast<size_t>(y) * dstW * 3;
         uint8_t* outRow = rgba.data() + static_cast<size_t>(y) * dstW * 4;
         for (int x = 0; x < dstW; ++x) {
             outRow[x * 4 + 0] = static_cast<uint8_t>((srcRow[x * 3 + 0] * shade) >> 8);
@@ -1073,17 +1124,11 @@ static bool RenderAllVariantsAndSaveDxt1(const std::vector<uint8_t>& rgb1280x720
     if (!WriteRgbaAsDxt1(rgba, dstW, dstH, basePath + ".dxt1")) return false;
 
     // ------------------------------------------------------------------
-    // 2) LOCKSCREEN (<TITLEID>_lock.dxt1):
-    //    ~20% blur + crisp white Nintendo Switch logo (zero glass/pills)
+    // 2) LOCKSCREEN (<TITLEID>_lock.dxt1) — optional lockBlurPct (0..100%) + optional logo
     // ------------------------------------------------------------------
-    std::vector<uint8_t> blurA = rgb1280x720;
-    std::vector<uint8_t> blurB(rgb1280x720.size());
-    for (int pass = 0; pass < 3; ++pass) {
-        BoxBlurH(blurA, blurB, dstW, dstH, 6);
-        BoxBlurV(blurB, blurA, dstW, dstH, 6);
-    }
+    std::vector<uint8_t> lockRgb = MakeBlurredRgb(rgb1280x720, dstW, dstH, g_blurCfg.lockBlurPct);
     for (int y = 0; y < dstH; ++y) {
-        const uint8_t* srcRow = blurA.data() + static_cast<size_t>(y) * dstW * 3;
+        const uint8_t* srcRow = lockRgb.data() + static_cast<size_t>(y) * dstW * 3;
         uint8_t* outRow = rgba.data() + static_cast<size_t>(y) * dstW * 4;
         for (int x = 0; x < dstW; ++x) {
             outRow[x * 4 + 0] = static_cast<uint8_t>((srcRow[x * 3 + 0] * 196) >> 8);
@@ -1092,19 +1137,17 @@ static bool RenderAllVariantsAndSaveDxt1(const std::vector<uint8_t>& rgb1280x720
             outRow[x * 4 + 3] = 255;
         }
     }
-    DrawCenteredSwitchLogo(rgba, dstW, dstH, 640.0f, 340.0f);
+    if (g_blurCfg.lockLogo) {
+        DrawCenteredSwitchLogo(rgba, dstW, dstH, 640.0f, 340.0f);
+    }
     WriteRgbaAsDxt1(rgba, dstW, dstH, basePath + "_lock.dxt1");
 
     // ------------------------------------------------------------------
-    // 3) SETTINGS (<TITLEID>_blur.dxt1):
-    //    ~50% blur + darker tint so all Settings menus stay super readable
+    // 3) SETTINGS (<TITLEID>_blur.dxt1) — optional setBlurPct (0..100%)
     // ------------------------------------------------------------------
-    for (int pass = 0; pass < 3; ++pass) {
-        BoxBlurH(blurA, blurB, dstW, dstH, 16);
-        BoxBlurV(blurB, blurA, dstW, dstH, 16);
-    }
+    std::vector<uint8_t> setRgb = MakeBlurredRgb(rgb1280x720, dstW, dstH, g_blurCfg.setBlurPct);
     for (int y = 0; y < dstH; ++y) {
-        const uint8_t* srcRow = blurA.data() + static_cast<size_t>(y) * dstW * 3;
+        const uint8_t* srcRow = setRgb.data() + static_cast<size_t>(y) * dstW * 3;
         uint8_t* outRow = rgba.data() + static_cast<size_t>(y) * dstW * 4;
         for (int x = 0; x < dstW; ++x) {
             outRow[x * 4 + 0] = static_cast<uint8_t>((srcRow[x * 3 + 0] * 148) >> 8);
@@ -1499,6 +1542,7 @@ enum class Screen {
     HeroPicker,
     SdImport,
     Adjust,
+    BlurSettings,
 };
 
 int main(int, char**) {
@@ -1580,8 +1624,9 @@ int main(int, char**) {
     PadState pad{};
     padInitializeDefault(&pad);
 
-    renderSplash(0.26f, "A ler chave SteamGridDB...", kKeyPath);
+    renderSplash(0.26f, "A ler chave SteamGridDB e opcoes...", kKeyPath);
     std::string apiKey = LoadApiKey();
+    g_blurCfg = LoadBlurConfig();
 
     renderSplash(0.30f, "A procurar jogos e ports instalados...", "");
     std::vector<GameItem> games;
@@ -1631,6 +1676,52 @@ int main(int, char**) {
     int importScroll = 0;
     ImageRGBA importPreviewImg;
     int importPreviewForSel = -1;
+
+    // Blur settings screen state
+    int blurSel = 0;
+    ImageRGBA blurPreviewImg;
+    int blurPreviewPct = -1;
+
+    auto rebuildBlurPreview = [&]() {
+        int pct = (blurSel == 0) ? g_blurCfg.lockBlurPct :
+                  (blurSel == 1) ? g_blurCfg.homeBlurPct :
+                  (blurSel == 2) ? g_blurCfg.setBlurPct  : g_blurCfg.lockBlurPct;
+        if (pct == blurPreviewPct && !blurPreviewImg.px.empty()) return;
+        blurPreviewPct = pct;
+        blurPreviewImg = {};
+        if (previewImg.w <= 0 || previewImg.h <= 0 || previewImg.px.empty()) return;
+        // Downscale preview to 480x270 for instant live blur feedback!
+        constexpr int pw = 480, ph = 270;
+        std::vector<uint8_t> rgb(static_cast<size_t>(pw) * ph * 3);
+        for (int y = 0; y < ph; ++y) {
+            int sy = (y * previewImg.h) / ph;
+            const uint8_t* sr = previewImg.px.data() + static_cast<size_t>(sy) * previewImg.w * 4;
+            uint8_t* dr = rgb.data() + static_cast<size_t>(y) * pw * 3;
+            for (int x = 0; x < pw; ++x) {
+                int sx = (x * previewImg.w) / pw;
+                dr[x * 3 + 0] = sr[sx * 4 + 0];
+                dr[x * 3 + 1] = sr[sx * 4 + 1];
+                dr[x * 3 + 2] = sr[sx * 4 + 2];
+            }
+        }
+        if (pct > 0) {
+            int rad = std::max(1, (pct * 12 + 50) / 100);
+            std::vector<uint8_t> tmp(rgb.size());
+            for (int pass = 0; pass < 3; ++pass) {
+                BoxBlurH(rgb, tmp, pw, ph, rad);
+                BoxBlurV(tmp, rgb, pw, ph, rad);
+            }
+        }
+        blurPreviewImg.w = pw;
+        blurPreviewImg.h = ph;
+        blurPreviewImg.px.resize(static_cast<size_t>(pw) * ph * 4);
+        for (size_t i = 0; i < static_cast<size_t>(pw) * ph; ++i) {
+            blurPreviewImg.px[i * 4 + 0] = rgb[i * 3 + 0];
+            blurPreviewImg.px[i * 4 + 1] = rgb[i * 3 + 1];
+            blurPreviewImg.px[i * 4 + 2] = rgb[i * 3 + 2];
+            blurPreviewImg.px[i * 4 + 3] = 255;
+        }
+    };
 
     // Interactive Preview & Adjust state
     ImageRGBA adjustSrc;
@@ -1729,16 +1820,16 @@ int main(int, char**) {
             ui.fillRoundedRect(16, 12, kWinW - 32, 46, 14.0f, Color{10, 15, 26, 210}, Color{56, 189, 248, 140}, 1.5f);
             char zoomBuf[32];
             std::snprintf(zoomBuf, sizeof(zoomBuf), "%.0f%%", adjustParams.zoom * 100.0f);
-            std::string topInfo = "Pre-visualizacao: " + TruncateUtf8(games[sel].name, 26)
-                                + "  |  " + std::to_string(adjustSrc.w) + "x" + std::to_string(adjustSrc.h)
-                                + "  |  Modo: " + FitModeLabel(adjustParams.mode)
-                                + "  |  Zoom: " + zoomBuf;
-            ui.drawText(30, 25, 17, kText, topInfo);
+            std::string topInfo = "Pre-visualizacao: " + TruncateUtf8(games[sel].name, 22)
+                                + " | " + FitModeLabel(adjustParams.mode)
+                                + " | Zoom: " + zoomBuf
+                                + " | Lock Blur: " + (g_blurCfg.lockBlurPct == 0 ? std::string("OFF") : (std::to_string(g_blurCfg.lockBlurPct) + "%"));
+            ui.drawText(30, 25, 16, kText, topInfo);
 
             // Compact bottom controls pill
             ui.fillRoundedRect(16, kWinH - 54, kWinW - 32, 44, 14.0f, Color{10, 15, 26, 220}, Color{148, 163, 184, 110}, 1.5f);
-            ui.drawText(30, kWinH - 42, 16, kText,
-                "(Analogico/Setas) Arrastar   (L/R) Zoom   (X) Modo 720p   (Y) Guias   (-) Reset   (A) APLICAR   (B) Voltar");
+            ui.drawText(24, kWinH - 42, 15, kText,
+                "(Setas) Arrastar  (L/R) Zoom  (ZL/ZR) Lock Blur %  (X) Modo 720p  (Y) Guias  (-) Reset  (A) APLICAR  (B) Voltar");
 
             ui.endFrame();
             return;
@@ -1791,12 +1882,16 @@ int main(int, char**) {
             }
 
             ui.drawText(626, 532, 18, kAccent, statusMsg, 610);
-            ui.drawText(626, 608, 15, kMuted, "Importar SD: sdmc:/config/qlaunch-dynbg/Import/");
+            std::string blurHint = "Desfoque -> Lock: " + std::to_string(g_blurCfg.lockBlurPct) + "%"
+                                 + " | Home: " + std::to_string(g_blurCfg.homeBlurPct) + "%"
+                                 + " | Def: " + std::to_string(g_blurCfg.setBlurPct) + "%"
+                                 + "  (Seta Dir = Configurar)";
+            ui.drawText(626, 608, 15, kMuted, blurHint);
 
             // Footer
             ui.fillRect(0, 660, kWinW, 60, kPanel);
-            ui.drawText(16, 681, 16, kText,
-                "(A) SteamGridDB   (B) Importar SD   (X) Auto-Fill   (Y) Chave   (-) Apagar   (ZR) Reconstruir   (ZL) Atualizar   (+) Sair");
+            ui.drawText(14, 681, 15, kText,
+                "(A) SGDB  (B) SD Import  (Dir) Desfoque %  (X) Auto-Fill  (Y) Chave  (-) Apagar  (ZR) Reconstruir  (ZL) Atualizar  (+) Sair");
 
         } else if (screen == Screen::GameSearch) {
             ui.fillRect(24, 80, kWinW - 48, 566, kPanel);
@@ -1902,6 +1997,56 @@ int main(int, char**) {
             ui.fillRect(0, 660, kWinW, 60, kPanel);
             ui.drawText(28, 680, 18, kText,
                 "(Cima/Baixo) Escolher imagem   (A) Pre-visualizar & Ajustar   (Y) Atualizar pasta   (B) Voltar");
+
+        } else if (screen == Screen::BlurSettings) {
+            ui.fillRect(24, 80, 560, 566, kPanel);
+            ui.drawText(42, 98, 24, kText, "Opcoes de Desfoque (Pre-processado)");
+            ui.drawText(42, 132, 16, kMuted, "Aplicado durante o download — 0% de peso extra na Switch!");
+
+            auto fmtPct = [](int v) -> std::string {
+                return (v <= 0) ? "Desligado (0%)" : (std::to_string(v) + "%");
+            };
+            const char* labels[4] = {
+                "Desfoque Lockscreen",
+                "Desfoque Home Menu",
+                "Desfoque Definicoes",
+                "Logo Switch no Lockscreen"
+            };
+            std::string vals[4] = {
+                fmtPct(g_blurCfg.lockBlurPct),
+                fmtPct(g_blurCfg.homeBlurPct),
+                fmtPct(g_blurCfg.setBlurPct),
+                g_blurCfg.lockLogo ? "Ligado" : "Desligado"
+            };
+
+            for (int i = 0; i < 4; ++i) {
+                int y = 180 + i * 74;
+                bool isSel = (i == blurSel);
+                ui.fillRect(38, y, 532, 58, isSel ? kRowSel : kRow);
+                if (isSel) ui.drawBorder(38, y, 532, 58, kAccent, 2);
+                ui.drawText(54, y + 17, 20, kText, labels[i]);
+                ui.drawText(365, y + 17, 20, isSel ? kAccent : kGreen, "< " + vals[i] + " >");
+            }
+
+            ui.drawText(42, 510, 16, kMuted,
+                "Dica: 0% deixa o fundo 100% nitido.\nUsa (A) para aplicar logo a todos os fundos ja guardados!", 520);
+
+            // Live blur preview on right panel
+            ui.fillRect(604, 80, 652, 566, kPanel);
+            ui.drawText(626, 98, 22, kText, "Pre-visualizacao ao vivo do desfoque");
+            const int bx = 626, by = 148, bw = 608, bh = 342;
+            ui.fillRect(bx, by, bw, bh, kBoxBg);
+            if (!blurPreviewImg.px.empty()) {
+                ui.drawImage(blurPreviewImg, bx, by, bw, bh);
+            } else {
+                ui.drawText(bx + 110, by + 158, 18, kMuted, "Seleciona um jogo com fundo para ver preview");
+            }
+            ui.drawBorder(bx, by, bw, bh, kBorder, 2);
+            ui.drawText(626, 518, 18, kAccent, statusMsg, 610);
+
+            ui.fillRect(0, 660, kWinW, 60, kPanel);
+            ui.drawText(24, 680, 18, kText,
+                "(Cima/Baixo) Opcao   (Esq/Dir) Alterar %   (A) Guardar & Aplicar a Todos   (B) Guardar & Voltar");
         }
 
         ui.endFrame();
@@ -1929,6 +2074,14 @@ int main(int, char**) {
             if (sel < scroll) scroll = sel;
             if (sel >= scroll + kVisibleRows) scroll = sel - kVisibleRows + 1;
             if (sel != previewForSel) reloadMainPreview();
+
+            if ((down & HidNpadButton_Right) || (down & HidNpadButton_StickLRight)) {
+                blurSel = 0;
+                blurPreviewPct = -1;
+                rebuildBlurPreview();
+                statusMsg = "Ajusta a % de desfoque com Esquerda/Direita.";
+                screen = Screen::BlurSettings;
+            }
 
             if (down & HidNpadButton_Y) {
                 std::string entered;
@@ -1967,7 +2120,9 @@ int main(int, char**) {
                 int updated = 0, failed = 0;
                 for (size_t i = 0; i < games.size(); ++i) {
                     if (!games[i].hasBg) continue;
-                    statusMsg = "A gerar Home + Lock 20% + Settings 50% (" + std::to_string(updated + 1) + "): " + games[i].name;
+                    statusMsg = "A reconstruir (Home " + std::to_string(g_blurCfg.homeBlurPct)
+                              + "% / Lock " + std::to_string(g_blurCfg.lockBlurPct)
+                              + "% / Def " + std::to_string(g_blurCfg.setBlurPct) + "%): " + games[i].name;
                     renderFrame();
                     if (ReapplyFiltersFromJpg(BgPathFor(games[i].tidHex)))
                         ++updated;
@@ -1977,7 +2132,9 @@ int main(int, char**) {
                 if (updated == 0 && failed == 0)
                     statusMsg = "Ainda nao tens fundos guardados para atualizar.";
                 else
-                    statusMsg = "Fundos (Home + Lock 20% + Settings 50%) gerados para " + std::to_string(updated) + " jogo(s)!"
+                    statusMsg = "Reconstruidos " + std::to_string(updated) + " jogo(s) (Lock "
+                              + std::to_string(g_blurCfg.lockBlurPct) + "% / Home "
+                              + std::to_string(g_blurCfg.homeBlurPct) + "%)!"
                               + (failed > 0 ? " (" + std::to_string(failed) + " sem .jpg)" : "");
             }
 
@@ -2187,12 +2344,20 @@ int main(int, char**) {
                 adjustParams.panX = 0.0f;
                 adjustParams.panY = 0.0f;
                 adjustDirty = true;
+            } else if (down & HidNpadButton_ZR) {
+                g_blurCfg.lockBlurPct = std::min(100, g_blurCfg.lockBlurPct + 10);
+                SaveBlurConfig(g_blurCfg);
+            } else if (down & HidNpadButton_ZL) {
+                g_blurCfg.lockBlurPct = std::max(0, g_blurCfg.lockBlurPct - 10);
+                SaveBlurConfig(g_blurCfg);
             } else if (down & HidNpadButton_A) {
-                // Render high-quality bilinear 1280x720 + Liquid Glass DXT1!
+                // Render high-quality bilinear 1280x720 + user-configured blur % variants!
                 ui.beginFrame();
                 ui.blitRgb1280x720(adjustFrameRgb);
-                ui.fillRoundedRect(340, 310, 600, 100, 20.0f, Color{10, 16, 28, 230}, kAccent, 2.0f);
-                ui.drawTextCentered(kWinW / 2, 344, 24, kText, "A gerar Home + Lock 20% + Settings 50%...");
+                ui.fillRoundedRect(300, 310, 680, 100, 20.0f, Color{10, 16, 28, 230}, kAccent, 2.0f);
+                ui.drawTextCentered(kWinW / 2, 344, 22, kText,
+                    "A guardar 720p (Lock " + std::to_string(g_blurCfg.lockBlurPct) + "% / Home "
+                    + std::to_string(g_blurCfg.homeBlurPct) + "%)...");
                 ui.endFrame();
 
                 if (adjustParams.mode == FitMode::FitBlur && adjustBlurBg.empty()) {
@@ -2241,6 +2406,45 @@ int main(int, char**) {
                     adjustParams.zoom = std::clamp(adjustParams.zoom - 0.025f, 1.0f, 2.5f);
                     adjustDirty = true;
                 }
+            }
+        } else if (screen == Screen::BlurSettings) {
+            if (down & HidNpadButton_B) {
+                SaveBlurConfig(g_blurCfg);
+                screen = Screen::Main;
+                statusMsg = "Opcoes de desfoque guardadas (Lock " + std::to_string(g_blurCfg.lockBlurPct)
+                          + "% / Home " + std::to_string(g_blurCfg.homeBlurPct) + "%).";
+            } else if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
+                blurSel = (blurSel + 1) % 4;
+                rebuildBlurPreview();
+            } else if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
+                blurSel = (blurSel + 3) % 4;
+                rebuildBlurPreview();
+            } else if (down & (HidNpadButton_Right | HidNpadButton_StickLRight)) {
+                if (blurSel == 0) g_blurCfg.lockBlurPct = std::min(100, g_blurCfg.lockBlurPct + 10);
+                else if (blurSel == 1) g_blurCfg.homeBlurPct = std::min(100, g_blurCfg.homeBlurPct + 10);
+                else if (blurSel == 2) g_blurCfg.setBlurPct = std::min(100, g_blurCfg.setBlurPct + 10);
+                else g_blurCfg.lockLogo = !g_blurCfg.lockLogo;
+                SaveBlurConfig(g_blurCfg);
+                rebuildBlurPreview();
+            } else if (down & (HidNpadButton_Left | HidNpadButton_StickLLeft)) {
+                if (blurSel == 0) g_blurCfg.lockBlurPct = std::max(0, g_blurCfg.lockBlurPct - 10);
+                else if (blurSel == 1) g_blurCfg.homeBlurPct = std::max(0, g_blurCfg.homeBlurPct - 10);
+                else if (blurSel == 2) g_blurCfg.setBlurPct = std::max(0, g_blurCfg.setBlurPct - 10);
+                else g_blurCfg.lockLogo = !g_blurCfg.lockLogo;
+                SaveBlurConfig(g_blurCfg);
+                rebuildBlurPreview();
+            } else if (down & HidNpadButton_A) {
+                SaveBlurConfig(g_blurCfg);
+                int updated = 0;
+                for (size_t i = 0; i < games.size(); ++i) {
+                    if (!games[i].hasBg) continue;
+                    statusMsg = "A aplicar desfoque (" + std::to_string(updated + 1) + "): " + games[i].name;
+                    renderFrame();
+                    if (ReapplyFiltersFromJpg(BgPathFor(games[i].tidHex))) ++updated;
+                }
+                screen = Screen::Main;
+                statusMsg = "Guardado e aplicado a " + std::to_string(updated) + " fundo(s)! (Lock "
+                          + std::to_string(g_blurCfg.lockBlurPct) + "% / Home " + std::to_string(g_blurCfg.homeBlurPct) + "%)";
             }
         }
 
