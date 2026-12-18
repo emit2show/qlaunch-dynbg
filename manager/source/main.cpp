@@ -178,6 +178,7 @@ public:
         m_fbOk = true;
         if (ttfData) {
             m_fontOk = stbtt_InitFont(&m_font, static_cast<const unsigned char*>(ttfData), 0) != 0;
+            if (m_fontOk) g_sharedFont = &m_font;
         }
         buildSplashBg();
         return true;
@@ -878,21 +879,85 @@ static void RenderFramedRgb1280x720(
     }
 }
 
-static void DrawCenteredSwitchLogo(std::vector<uint8_t>& rgba, int dstW, int dstH, float cx, float cy) {
-    // Crisp white Nintendo Switch Joy-Con emblem (approx 164x156) with soft shadow
-    const float lx = cx - 42.0f;
-    const float rx = cx + 42.0f;
-    int x0 = std::max(0, static_cast<int>(cx - 100.0f));
-    int x1 = std::min(dstW - 1, static_cast<int>(cx + 100.0f));
-    int y0 = std::max(0, static_cast<int>(cy - 96.0f));
-    int y1 = std::min(dstH - 1, static_cast<int>(cy + 96.0f));
+static const stbtt_fontinfo* g_sharedFont = nullptr;
+
+static inline float SdAsymRoundedBox(float px, float py, float cx, float cy, float hw, float hh, float rLeft, float rRight) {
+    float r = (px < cx) ? rLeft : rRight;
+    float qx = std::fabs(px - cx) - (hw - r);
+    float qy = std::fabs(py - cy) - (hh - r);
+    float ax = std::max(qx, 0.0f);
+    float ay = std::max(qy, 0.0f);
+    return std::sqrt(ax * ax + ay * ay) + std::min(std::max(qx, qy), 0.0f) - r;
+}
+
+static void DrawWordmarkTextRgba(std::vector<uint8_t>& rgba, int dstW, int dstH,
+                                 int x, int y, int sizePx, int extraTracking, int boldPx, const char* text) {
+    if (!g_sharedFont || !text) return;
+    const float scale = stbtt_ScaleForPixelHeight(g_sharedFont, static_cast<float>(sizePx));
+    int ascent = 0, descent = 0, lineGap = 0;
+    stbtt_GetFontVMetrics(g_sharedFont, &ascent, &descent, &lineGap);
+    const int baseline = y + static_cast<int>(ascent * scale);
+    int penX = x;
+
+    for (const char* p = text; *p; ++p) {
+        int cp = static_cast<unsigned char>(*p);
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(g_sharedFont, cp, &adv, &lsb);
+        int gw = 0, gh = 0, gxoff = 0, gyoff = 0;
+        unsigned char* bmp = stbtt_GetCodepointBitmap(g_sharedFont, scale, scale, cp, &gw, &gh, &gxoff, &gyoff);
+        if (bmp && gw > 0 && gh > 0) {
+            for (int bx = 0; bx <= boldPx; ++bx) {
+                for (int by = 0; by <= (boldPx > 0 ? 1 : 0); ++by) {
+                    const int ox = penX + gxoff + bx;
+                    const int oy = baseline + gyoff + by;
+                    for (int row = 0; row < gh; ++row) {
+                        int py = oy + row;
+                        if (py < 0 || py >= dstH) continue;
+                        uint8_t* dstRow = rgba.data() + static_cast<size_t>(py) * dstW * 4;
+                        for (int col = 0; col < gw; ++col) {
+                            uint8_t a = bmp[row * gw + col];
+                            if (a == 0) continue;
+                            int px = ox + col;
+                            if (px < 0 || px >= dstW) continue;
+                            // Soft shadow first on pass 0
+                            if (bx == 0 && by == 0 && py + 3 < dstH && px + 2 < dstW) {
+                                uint8_t* sh = rgba.data() + (static_cast<size_t>(py + 3) * dstW + (px + 2)) * 4;
+                                float sa = (a / 255.0f) * 0.35f;
+                                sh[0] = static_cast<uint8_t>(sh[0] * (1.0f - sa));
+                                sh[1] = static_cast<uint8_t>(sh[1] * (1.0f - sa));
+                                sh[2] = static_cast<uint8_t>(sh[2] * (1.0f - sa));
+                            }
+                            float cov = (a / 255.0f) * 0.96f;
+                            float inv = 1.0f - cov;
+                            dstRow[px * 4 + 0] = static_cast<uint8_t>(dstRow[px * 4 + 0] * inv + 250.0f * cov);
+                            dstRow[px * 4 + 1] = static_cast<uint8_t>(dstRow[px * 4 + 1] * inv + 252.0f * cov);
+                            dstRow[px * 4 + 2] = static_cast<uint8_t>(dstRow[px * 4 + 2] * inv + 255.0f * cov);
+                        }
+                    }
+                }
+            }
+        }
+        if (bmp) stbtt_FreeBitmap(bmp, nullptr);
+        penX += static_cast<int>(adv * scale + 0.5f) + extraTracking;
+    }
+}
+
+static void DrawCenteredSwitchLogo(std::vector<uint8_t>& rgba, int dstW, int dstH, float /*cx*/, float cy) {
+    // Authentic horizontal Nintendo Switch lockscreen lockup: [Joy-Con]  NINTENDO / SWITCH
+    const float iconCx = g_sharedFont ? 404.0f : 640.0f;
+    const float lx = iconCx - 37.0f;
+    const float rx = iconCx + 37.0f;
+    int x0 = std::max(0, static_cast<int>(iconCx - 90.0f));
+    int x1 = std::min(dstW - 1, static_cast<int>(iconCx + 90.0f));
+    int y0 = std::max(0, static_cast<int>(cy - 90.0f));
+    int y1 = std::min(dstH - 1, static_cast<int>(cy + 90.0f));
 
     auto logoSdf = [&](float px, float py) -> float {
-        float lOut = SdRoundedBox(px, py, lx, cy, 32.0f, 72.0f, 24.0f);
-        float lIn  = SdRoundedBox(px, py, lx, cy, 19.0f, 59.0f, 14.0f);
-        float lDot = std::hypot(px - lx, py - (cy - 24.0f)) - 13.0f;
-        float rOut = SdRoundedBox(px, py, rx, cy, 32.0f, 72.0f, 24.0f);
-        float rDot = std::hypot(px - rx, py - (cy + 16.0f)) - 13.0f;
+        float lOut = SdAsymRoundedBox(px, py, lx, cy, 30.0f, 70.0f, 26.0f, 4.0f);
+        float lIn  = SdAsymRoundedBox(px, py, lx, cy, 17.0f, 57.0f, 14.0f, 2.0f);
+        float lDot = std::hypot(px - lx, py - (cy - 22.0f)) - 12.0f;
+        float rOut = SdAsymRoundedBox(px, py, rx, cy, 30.0f, 70.0f, 4.0f, 26.0f);
+        float rDot = std::hypot(px - rx, py - (cy + 16.0f)) - 12.0f;
         float lShape = std::min(std::max(lOut, -lIn), lDot);
         float rShape = std::max(rOut, -rDot);
         return std::min(lShape, rShape);
@@ -913,13 +978,18 @@ static void DrawCenteredSwitchLogo(std::vector<uint8_t>& rgba, int dstW, int dst
                 oRow[x * 4 + 2] = static_cast<uint8_t>(oRow[x * 4 + 2] * sh);
             }
             if (d < 1.5f) {
-                float cov = std::clamp((1.5f - d) / 3.0f, 0.0f, 1.0f) * 0.94f;
+                float cov = std::clamp((1.5f - d) / 3.0f, 0.0f, 1.0f) * 0.96f;
                 float inv = 1.0f - cov;
-                oRow[x * 4 + 0] = static_cast<uint8_t>(oRow[x * 4 + 0] * inv + 248.0f * cov);
-                oRow[x * 4 + 1] = static_cast<uint8_t>(oRow[x * 4 + 1] * inv + 250.0f * cov);
+                oRow[x * 4 + 0] = static_cast<uint8_t>(oRow[x * 4 + 0] * inv + 250.0f * cov);
+                oRow[x * 4 + 1] = static_cast<uint8_t>(oRow[x * 4 + 1] * inv + 252.0f * cov);
                 oRow[x * 4 + 2] = static_cast<uint8_t>(oRow[x * 4 + 2] * inv + 255.0f * cov);
             }
         }
+    }
+
+    if (g_sharedFont) {
+        DrawWordmarkTextRgba(rgba, dstW, dstH, 504, static_cast<int>(cy) - 62, 46, 16, 2, "NINTENDO");
+        DrawWordmarkTextRgba(rgba, dstW, dstH, 498, static_cast<int>(cy) - 10, 92, 10, 3, "SWITCH");
     }
 }
 

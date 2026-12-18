@@ -24,28 +24,33 @@ def sd_rounded_box(px: float, py: float, cx: float, cy: float, hw: float, hh: fl
     return math.hypot(ax, ay) + min(max(qx, qy), 0.0) - r
 
 
+def sd_asym_rounded_box(px: float, py: float, cx: float, cy: float, hw: float, hh: float, r_left: float, r_right: float) -> float:
+    r = r_left if px < cx else r_right
+    qx = abs(px - cx) - (hw - r)
+    qy = abs(py - cy) - (hh - r)
+    ax = max(qx, 0.0)
+    ay = max(qy, 0.0)
+    return math.hypot(ax, ay) + min(max(qx, qy), 0.0) - r
+
+
 def draw_switch_logo_mask(px: float, py: float, cx: float = 640.0, cy: float = 340.0) -> float:
-    """Clean procedural vector mask (0..1) for the centered Nintendo Switch Joy-Con icon."""
-    # Left Joy-Con (hollow outline with top stick dot) + Right Joy-Con (solid with middle stick dot)
-    # Centered at (cx, cy), total icon size ~150x150
-    lx = cx - 42.0
-    rx = cx + 42.0
-    # Left Joy-Con outer rounded rect (width 64, height 144, left corners r=30, right corners r=8)
-    in_left_outer = sd_rounded_box(px, py, lx, cy, 32.0, 72.0, 24.0)
-    in_left_inner = sd_rounded_box(px, py, lx, cy, 19.0, 59.0, 14.0)
-    left_stick = math.hypot(px - lx, py - (cy - 24.0)) - 13.0
+    """Clean asymmetric Nintendo Switch Joy-Con logo mask (rounded outer edges, straight inner seam)."""
+    lx = cx - 37.0
+    rx = cx + 37.0
+    # Left Joy-Con: hollow outline, rounded on LEFT only (r=26), flat inner RIGHT edge (r=4)
+    in_left_outer = sd_asym_rounded_box(px, py, lx, cy, 30.0, 70.0, 26.0, 4.0)
+    in_left_inner = sd_asym_rounded_box(px, py, lx, cy, 17.0, 57.0, 14.0, 2.0)
+    left_stick = math.hypot(px - lx, py - (cy - 22.0)) - 12.0
 
-    # Right Joy-Con solid rounded rect with cutout stick dot
-    in_right_outer = sd_rounded_box(px, py, rx, cy, 32.0, 72.0, 24.0)
-    right_stick = math.hypot(px - rx, py - (cy + 16.0)) - 13.0
+    # Right Joy-Con: solid, flat inner LEFT edge (r=4), rounded on RIGHT only (r=26), hollow stick dot
+    in_right_outer = sd_asym_rounded_box(px, py, rx, cy, 30.0, 70.0, 4.0, 26.0)
+    right_stick = math.hypot(px - rx, py - (cy + 16.0)) - 12.0
 
-    # Combine SDFs
     left_ring = max(in_left_outer, -in_left_inner)
     left_shape = min(left_ring, left_stick)
     right_shape = max(in_right_outer, -right_stick)
     d = min(left_shape, right_shape)
 
-    # Anti-aliased coverage
     if d <= -1.5:
         return 1.0
     if d >= 1.5:
