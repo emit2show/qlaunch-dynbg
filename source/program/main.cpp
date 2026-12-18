@@ -90,7 +90,7 @@ static inline u64 ReadSystemTick() {
     asm volatile("mrs %0, cntpct_el0" : "=r"(v));
     return v;
 }
-constexpr u64 kDelayTicks = 2ULL * 19200000ULL; // Switch CNTPCT_EL0 = 19.2 MHz -> exact 2.0s
+constexpr u64 kDelayTicks = 0ULL; // Instant swap with silky-smooth 60 FPS GPU alpha fade!
 enum FadeState : int { kFadeIdle = 0, kFadeOut = 1, kFadeIn = 2 };
 u64 g_pendingTid = 0;
 u64 g_pendingStartTick = 0;
@@ -217,7 +217,7 @@ void TickDelayedFade() {
     if (!g_bgTex || !g_bgPane) return;
 
     if (g_fadeState == kFadeOut) {
-        g_fadeAlpha -= 24;
+        g_fadeAlpha -= 36;
         if (g_fadeAlpha <= 0) {
             g_fadeAlpha = 0;
             SetBgPaneAlpha(0);
@@ -230,7 +230,7 @@ void TickDelayedFade() {
     }
 
     if (g_fadeState == kFadeIn) {
-        g_fadeAlpha += 14;
+        g_fadeAlpha += 22;
         if (g_fadeAlpha >= 255) {
             g_fadeAlpha = 255;
             SetBgPaneAlpha(255);
