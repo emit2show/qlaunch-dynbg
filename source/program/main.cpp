@@ -10,7 +10,8 @@ namespace {
 constexpr ptrdiff_t kOffRtldModuleTypeCheck = 0x0000088C; // CMP W8, #3 (X2=meminfo.addr, W8=meminfo.type)
 constexpr ptrdiff_t kOffMemPoolSetFlags     = 0x001433F8; // LDR X9, [X9] right before BLR nvnMemoryPoolBuilderSetFlags(X0, W1)
 constexpr ptrdiff_t kOffRdtBaseAfterBuild   = 0x005DB808; // LDR X0, [X19, #0x18] (X19=RdtBase nn::ui2d::Layout*)
-constexpr ptrdiff_t kOffLayoutBuild         = 0x00BE3A00; // nn::ui2d::Layout::Build(this, ...)
+constexpr ptrdiff_t kOffEntMainAfterBuild   = 0x0050AC54; // LDR X2, [X19, #0x1A20] (EntMain wrapperPtr right after BL 0xBE3A00)
+constexpr ptrdiff_t kOffSetBgAfterBuild     = 0x0060BB5C; // LDR X0, [X19, #0xB50]  (Set BaseBg wrapperPtr right after BL 0xBE3A00)
 constexpr ptrdiff_t kOffOnTileFocused       = 0x005E19B0; // STR X8, [X0, #0xA0] (X23=focused RdtBtnIconGame*, X8=focused appId!)
 constexpr ptrdiff_t kOffBindIconWithItem    = 0x005E6C78; // MOV X0, X19 (X19=RdtBtnIconGame*, *(u64*)X20=appId)
 constexpr ptrdiff_t kOffFindPaneByName      = 0x00BE4B70; // nn::ui2d::Pane::FindPaneByName(rootPane, name)
@@ -80,27 +81,6 @@ bool  g_showingCustom = false;
 
 u64 g_loadedTid = 0;
 u64 g_lastTid = 0;
-u64 g_savedLastTid = 0;
-constexpr const char* kLastTidPath = "/config/qlaunch-dynbg/last.bin";
-
-static u64 GetOrLoadLastTid() {
-    if (g_lastTid != 0) return g_lastTid;
-    u64 diskTid = 0;
-    if (dynbg::sd::ReadSmallFile(kLastTidPath, &diskTid, sizeof(diskTid)) && diskTid != 0) {
-        g_lastTid = diskTid;
-        g_savedLastTid = diskTid;
-    }
-    return g_lastTid;
-}
-
-static void SaveLastTidIfChanged(u64 tid) {
-    if (tid == 0) return;
-    g_lastTid = tid;
-    if (tid != g_savedLastTid) {
-        g_savedLastTid = tid;
-        dynbg::sd::WriteSmallFile(kLastTidPath, &tid, sizeof(tid));
-    }
-}
 
 struct TileEntry {
     uintptr_t tile;
@@ -192,7 +172,7 @@ bool TryStreamGameDxt1ToGpu(u64 tid) {
 }
 
 void ApplyBackgroundForTid(u64 tid) {
-    if (tid != 0) SaveLastTidIfChanged(tid);
+    if (tid != 0) g_lastTid = tid;
     if (!g_bgTex || tid == 0 || tid == g_loadedTid) return;
     g_loadedTid = tid;
     if (TryStreamGameDxt1ToGpu(tid)) {
@@ -232,10 +212,8 @@ void* ExtractWritable1280x720Dxt1(void* bgPane) {
     return nullptr;
 }
 
-void OnAnyLayoutBuilt(void* wrapperPtr) {
-    if (!wrapperPtr) return;
-    // Verified from 0x5DB7D0..0x5DB808:
-    //   0xBE3A00 takes wrapperPtr; Layout* is at *(wrapperPtr + 0xA0), rootPane is at *(Layout* + 0x18)
+void ApplyVariantToWrapper(void* wrapperPtr, const char* suffix) {
+    if (g_lastTid == 0 || reinterpret_cast<uintptr_t>(wrapperPtr) < 0x10000000ull) return;
     void* layoutPtr = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(wrapperPtr) + 0xA0);
     if (reinterpret_cast<uintptr_t>(layoutPtr) < 0x10000000ull) return;
     void* rootPane = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(layoutPtr) + 0x18);
@@ -243,39 +221,19 @@ void OnAnyLayoutBuilt(void* wrapperPtr) {
 
     const uintptr_t base = exl::util::modules::GetTargetStart();
     auto findPane = reinterpret_cast<FindPaneFn>(base + kOffFindPaneByName);
-
     void* bgPane = findPane(rootPane, "exelixBG");
     if (!bgPane) return;
-
-    // Home Menu (RdtBase) is handled by HookRdtBaseBuild right after Build returns
-    if (findPane(rootPane, "N_GameRoot") != nullptr) return;
 
     void* nvnTex = ExtractWritable1280x720Dxt1(bgPane);
     if (!nvnTex || nvnTex == g_bgTex) return;
 
-    const u64 tid = GetOrLoadLastTid();
-    if (tid == 0) return;
-
-    const bool isLock = (findPane(rootPane, "N_Lock") != nullptr || findPane(rootPane, "P_LockBgR") != nullptr);
-    const bool isApps = (!isLock && (findPane(rootPane, "N_PosAll") != nullptr || findPane(rootPane, "L_BtnIconGame_00") != nullptr));
-
     char path[128];
-    if (isLock) {
-        std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX_lock.dxt1", static_cast<unsigned long long>(tid));
-        if (!TryStreamFileToTex(nvnTex, path)) {
-            std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1", static_cast<unsigned long long>(tid));
-            TryStreamFileToTex(nvnTex, path);
-        }
-    } else if (isApps) {
-        std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1", static_cast<unsigned long long>(tid));
+    std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX%s.dxt1",
+                  static_cast<unsigned long long>(g_lastTid), suffix);
+    if (!TryStreamFileToTex(nvnTex, path) && suffix[0] != '\0') {
+        std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1",
+                      static_cast<unsigned long long>(g_lastTid));
         TryStreamFileToTex(nvnTex, path);
-    } else {
-        // Settings (Set.szs) -> 50% blurred version
-        std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX_blur.dxt1", static_cast<unsigned long long>(tid));
-        if (!TryStreamFileToTex(nvnTex, path)) {
-            std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1", static_cast<unsigned long long>(tid));
-            TryStreamFileToTex(nvnTex, path);
-        }
     }
 }
 
@@ -438,18 +396,23 @@ HOOK_DEFINE_INLINE(HookOnTileFocused) {
     }
 };
 
-// Hook 4: nn::ui2d::Layout::Build — automatically updates Lockscreen (20% blur), All Apps, and Settings (50% blur)!
-static int g_layoutBuildDepth = 0;
+// Hook 4: EntMain.bflyt built (Lockscreen) — safe inline hook, 20% blur + Switch logo!
+HOOK_DEFINE_INLINE(HookEntMainBuild) {
+    static void Callback(exl::hook::InlineCtx* ctx) {
+        const uintptr_t obj = static_cast<uintptr_t>(ctx->X[19]);
+        if (obj < 0x10000000ull) return;
+        void* wrapper = *reinterpret_cast<void**>(obj + 0x1A20);
+        ApplyVariantToWrapper(wrapper, "_lock");
+    }
+};
 
-HOOK_DEFINE_TRAMPOLINE(HookLayoutBuild) {
-    static u64 Callback(void* self, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7) {
-        ++g_layoutBuildDepth;
-        const u64 ret = Orig(self, a1, a2, a3, a4, a5, a6, a7);
-        --g_layoutBuildDepth;
-        if (g_layoutBuildDepth == 0) {
-            OnAnyLayoutBuilt(self);
-        }
-        return ret;
+// Hook 5: Set BaseBg.bflyt built (Settings) — safe inline hook, 50% blur!
+HOOK_DEFINE_INLINE(HookSetBgBuild) {
+    static void Callback(exl::hook::InlineCtx* ctx) {
+        const uintptr_t obj = static_cast<uintptr_t>(ctx->X[19]);
+        if (obj < 0x10000000ull) return;
+        void* wrapper = *reinterpret_cast<void**>(obj + 0xB50);
+        ApplyVariantToWrapper(wrapper, "_blur");
     }
 };
 
@@ -461,7 +424,8 @@ extern "C" void exl_main(void* x0, void* x1) {
     HookSkipSelfInQlaunchRtld::InstallAtOffset(kOffRtldModuleTypeCheck);
     HookMemoryPoolFlags::InstallAtOffset(kOffMemPoolSetFlags);
     HookRdtBaseBuild::InstallAtOffset(kOffRdtBaseAfterBuild);
-    HookLayoutBuild::InstallAtOffset(kOffLayoutBuild);
+    HookEntMainBuild::InstallAtOffset(kOffEntMainAfterBuild);
+    HookSetBgBuild::InstallAtOffset(kOffSetBgAfterBuild);
     HookBindIconWithItem::InstallAtOffset(kOffBindIconWithItem);
     HookOnTileFocused::InstallAtOffset(kOffOnTileFocused);
 
