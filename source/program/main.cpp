@@ -10,6 +10,7 @@ namespace {
 constexpr ptrdiff_t kOffRtldModuleTypeCheck = 0x0000088C; // CMP W8, #3 (X2=meminfo.addr, W8=meminfo.type)
 constexpr ptrdiff_t kOffMemPoolSetFlags     = 0x001433F8; // LDR X9, [X9] right before BLR nvnMemoryPoolBuilderSetFlags(X0, W1)
 constexpr ptrdiff_t kOffRdtBaseAfterBuild   = 0x005DB808; // LDR X0, [X19, #0x18] (X19=RdtBase nn::ui2d::Layout*)
+constexpr ptrdiff_t kOffLayoutBuild         = 0x00BE3A00; // nn::ui2d::Layout::Build(this, ...)
 constexpr ptrdiff_t kOffOnTileFocused       = 0x005E19B0; // STR X8, [X0, #0xA0] (X23=focused RdtBtnIconGame*, X8=focused appId!)
 constexpr ptrdiff_t kOffBindIconWithItem    = 0x005E6C78; // MOV X0, X19 (X19=RdtBtnIconGame*, *(u64*)X20=appId)
 constexpr ptrdiff_t kOffFindPaneByName      = 0x00BE4B70; // nn::ui2d::Pane::FindPaneByName(rootPane, name)
@@ -78,6 +79,28 @@ int   g_bgFmt = 0;
 bool  g_showingCustom = false;
 
 u64 g_loadedTid = 0;
+u64 g_lastTid = 0;
+u64 g_savedLastTid = 0;
+constexpr const char* kLastTidPath = "/config/qlaunch-dynbg/last.bin";
+
+static u64 GetOrLoadLastTid() {
+    if (g_lastTid != 0) return g_lastTid;
+    u64 diskTid = 0;
+    if (dynbg::sd::ReadSmallFile(kLastTidPath, &diskTid, sizeof(diskTid)) && diskTid != 0) {
+        g_lastTid = diskTid;
+        g_savedLastTid = diskTid;
+    }
+    return g_lastTid;
+}
+
+static void SaveLastTidIfChanged(u64 tid) {
+    if (tid == 0) return;
+    g_lastTid = tid;
+    if (tid != g_savedLastTid) {
+        g_savedLastTid = tid;
+        dynbg::sd::WriteSmallFile(kLastTidPath, &tid, sizeof(tid));
+    }
+}
 
 struct TileEntry {
     uintptr_t tile;
@@ -133,6 +156,7 @@ void UploadDefaultGradientToGpu() {
 }
 
 struct StripUploadCtx {
+    void* tex;
     NvnTexWriteFn writeTx;
 };
 
@@ -141,29 +165,34 @@ void OnDxt1Strip(size_t offset, const void* data, size_t, void* user) {
     const int stripIdx = static_cast<int>(offset / kStripBytes);
     const int y = stripIdx * kStripH;
     const NVNcopyRegion reg{0, y, 0, kDxtW, kStripH, 1};
-    c->writeTx(g_bgTex, nullptr, &reg, data);
+    c->writeTx(c->tex, nullptr, &reg, data);
 }
 
-bool TryStreamGameDxt1ToGpu(u64 tid) {
-    if (!g_bgTex || g_bgW != kDxtW || g_bgH != kDxtH) return false;
+bool TryStreamFileToTex(void* tex, const char* path) {
+    if (!tex || !path) return false;
     auto writeTx = ResolveNvn<NvnTexWriteFn>(kGotNvnTextureWriteTexels);
     auto flushTx = ResolveNvn<NvnTexFlushFn>(kGotNvnTextureFlushTexels);
     if (!writeTx) return false;
 
-    char path[128];
-    std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1",
-                  static_cast<unsigned long long>(tid));
-
-    StripUploadCtx ctx{writeTx};
+    StripUploadCtx ctx{tex, writeTx};
     const bool ok = dynbg::sd::StreamFileChunks(path, kDxt1TotalBytes, kStripBytes, g_stripBuf, &OnDxt1Strip, &ctx);
     if (ok && flushTx) {
         const NVNcopyRegion full{0, 0, 0, kDxtW, kDxtH, 1};
-        flushTx(g_bgTex, nullptr, &full);
+        flushTx(tex, nullptr, &full);
     }
     return ok;
 }
 
+bool TryStreamGameDxt1ToGpu(u64 tid) {
+    if (!g_bgTex || g_bgW != kDxtW || g_bgH != kDxtH) return false;
+    char path[128];
+    std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1",
+                  static_cast<unsigned long long>(tid));
+    return TryStreamFileToTex(g_bgTex, path);
+}
+
 void ApplyBackgroundForTid(u64 tid) {
+    if (tid != 0) SaveLastTidIfChanged(tid);
     if (!g_bgTex || tid == 0 || tid == g_loadedTid) return;
     g_loadedTid = tid;
     if (TryStreamGameDxt1ToGpu(tid)) {
@@ -171,6 +200,78 @@ void ApplyBackgroundForTid(u64 tid) {
     } else if (g_showingCustom) {
         UploadDefaultGradientToGpu();
         g_showingCustom = false;
+    }
+}
+
+void* ExtractWritable1280x720Dxt1(void* bgPane) {
+    if (!bgPane) return nullptr;
+    const uintptr_t base = exl::util::modules::GetTargetStart();
+    auto getMat = reinterpret_cast<GetMaterialFn>(base + kOffPictureGetMaterial);
+    void* mat = getMat(bgPane);
+    void* texMaps = mat ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mat) + 0x18) : nullptr;
+    void* texInfo = texMaps ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(texMaps) + 0x08) : nullptr;
+    if (!texInfo) return nullptr;
+
+    void* resTex = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(texInfo) + 0x10);
+    void* gfxTex = resTex ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(resTex) + 0x80) : nullptr;
+    void* nvnTex = gfxTex ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(gfxTex) + 0x08) : nullptr;
+    if (!nvnTex) return nullptr;
+
+    auto getW   = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetWidth);
+    auto getH   = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetHeight);
+    auto getFmt = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetFormat);
+    const int w   = getW   ? getW(nvnTex)   : 0;
+    const int h   = getH   ? getH(nvnTex)   : 0;
+    const int fmt = getFmt ? getFmt(nvnTex) : 0;
+
+    void* pool   = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(nvnTex) + 0x10);
+    void* cpuMap = pool ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pool) + 0x30) : nullptr;
+    if (w == kDxtW && h == kDxtH && IsDxt1Fmt(fmt) && cpuMap != nullptr) {
+        return nvnTex;
+    }
+    return nullptr;
+}
+
+void OnAnyLayoutBuilt(void* layoutPtr) {
+    if (!layoutPtr) return;
+    void* rootPane = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(layoutPtr) + 0x18);
+    if (!rootPane) return;
+
+    const uintptr_t base = exl::util::modules::GetTargetStart();
+    auto findPane = reinterpret_cast<FindPaneFn>(base + kOffFindPaneByName);
+
+    void* bgPane = findPane(rootPane, "exelixBG");
+    if (!bgPane) return;
+
+    // Home Menu (RdtBase) is handled by HookRdtBaseBuild right after Build returns
+    if (findPane(rootPane, "N_GameRoot") != nullptr) return;
+
+    void* nvnTex = ExtractWritable1280x720Dxt1(bgPane);
+    if (!nvnTex || nvnTex == g_bgTex) return;
+
+    const u64 tid = GetOrLoadLastTid();
+    if (tid == 0) return;
+
+    const bool isLock = (findPane(rootPane, "N_Lock") != nullptr || findPane(rootPane, "P_LockBgR") != nullptr);
+    const bool isApps = (!isLock && (findPane(rootPane, "N_PosAll") != nullptr || findPane(rootPane, "L_BtnIconGame_00") != nullptr));
+
+    char path[128];
+    if (isLock) {
+        std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX_lock.dxt1", static_cast<unsigned long long>(tid));
+        if (!TryStreamFileToTex(nvnTex, path)) {
+            std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1", static_cast<unsigned long long>(tid));
+            TryStreamFileToTex(nvnTex, path);
+        }
+    } else if (isApps) {
+        std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1", static_cast<unsigned long long>(tid));
+        TryStreamFileToTex(nvnTex, path);
+    } else {
+        // Settings (Set.szs) -> 50% blurred version
+        std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX_blur.dxt1", static_cast<unsigned long long>(tid));
+        if (!TryStreamFileToTex(nvnTex, path)) {
+            std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1", static_cast<unsigned long long>(tid));
+            TryStreamFileToTex(nvnTex, path);
+        }
     }
 }
 
@@ -333,6 +434,21 @@ HOOK_DEFINE_INLINE(HookOnTileFocused) {
     }
 };
 
+// Hook 4: nn::ui2d::Layout::Build — automatically updates Lockscreen (20% blur), All Apps, and Settings (50% blur)!
+static int g_layoutBuildDepth = 0;
+
+HOOK_DEFINE_TRAMPOLINE(HookLayoutBuild) {
+    static u64 Callback(void* self, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7) {
+        ++g_layoutBuildDepth;
+        const u64 ret = Orig(self, a1, a2, a3, a4, a5, a6, a7);
+        --g_layoutBuildDepth;
+        if (g_layoutBuildDepth == 0) {
+            OnAnyLayoutBuilt(self);
+        }
+        return ret;
+    }
+};
+
 } // namespace
 
 extern "C" void exl_main(void* x0, void* x1) {
@@ -341,6 +457,7 @@ extern "C" void exl_main(void* x0, void* x1) {
     HookSkipSelfInQlaunchRtld::InstallAtOffset(kOffRtldModuleTypeCheck);
     HookMemoryPoolFlags::InstallAtOffset(kOffMemPoolSetFlags);
     HookRdtBaseBuild::InstallAtOffset(kOffRdtBaseAfterBuild);
+    HookLayoutBuild::InstallAtOffset(kOffLayoutBuild);
     HookBindIconWithItem::InstallAtOffset(kOffBindIconWithItem);
     HookOnTileFocused::InstallAtOffset(kOffOnTileFocused);
 

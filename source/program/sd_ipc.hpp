@@ -361,6 +361,61 @@ static inline bool StreamFileChunks(const char* path, size_t expectedTotal, size
     return ok;
 }
 
+static inline bool ReadSmallFile(const char* path, void* outBuf, size_t exactBytes) {
+    while (detail::g_lock.test_and_set(std::memory_order_acquire)) {}
+    bool ok = false;
+    Handle sm = INVALID_HANDLE, fsp = INVALID_HANDLE, sdfs = INVALID_HANDLE, file = INVALID_HANDLE;
+    if (R_SUCCEEDED(detail::ConnectSm(&sm))) {
+        Result rc = detail::SmGetService(sm, "fsp-srv", &fsp);
+        svcCloseHandle(sm);
+        if (R_SUCCEEDED(rc) && R_SUCCEEDED(detail::FspSetCurrentProcess(fsp)) &&
+            R_SUCCEEDED(detail::FspOpenSdCard(fsp, &sdfs))) {
+            if (R_SUCCEEDED(detail::FsOpenFile(sdfs, path, 1, &file)) && file != INVALID_HANDLE) {
+                s64 fsz = 0;
+                u64 got = 0;
+                if (R_SUCCEEDED(detail::FileGetSize(file, &fsz)) &&
+                    static_cast<size_t>(fsz) == exactBytes &&
+                    R_SUCCEEDED(detail::FileRead(file, 0, outBuf, exactBytes, &got)) &&
+                    got == exactBytes) {
+                    ok = true;
+                }
+                svcCloseHandle(file);
+            }
+            if (sdfs != INVALID_HANDLE) svcCloseHandle(sdfs);
+        }
+        if (fsp != INVALID_HANDLE) svcCloseHandle(fsp);
+    }
+    detail::g_lock.clear(std::memory_order_release);
+    return ok;
+}
+
+static inline bool WriteSmallFile(const char* path, const void* data, size_t bytes) {
+    while (detail::g_lock.test_and_set(std::memory_order_acquire)) {}
+    bool ok = false;
+    Handle sm = INVALID_HANDLE, fsp = INVALID_HANDLE, sdfs = INVALID_HANDLE, file = INVALID_HANDLE;
+    if (R_SUCCEEDED(detail::ConnectSm(&sm))) {
+        Result rc = detail::SmGetService(sm, "fsp-srv", &fsp);
+        svcCloseHandle(sm);
+        if (R_SUCCEEDED(rc) && R_SUCCEEDED(detail::FspSetCurrentProcess(fsp)) &&
+            R_SUCCEEDED(detail::FspOpenSdCard(fsp, &sdfs))) {
+            detail::FsCreateDirectory(sdfs, "/config");
+            detail::FsCreateDirectory(sdfs, "/config/qlaunch-dynbg");
+            if (R_FAILED(detail::FsOpenFile(sdfs, path, 6, &file))) {
+                detail::FsCreateFile(sdfs, path);
+                detail::FsOpenFile(sdfs, path, 6, &file);
+            }
+            if (file != INVALID_HANDLE) {
+                ok = R_SUCCEEDED(detail::FileWrite(file, 0, data, bytes));
+                svcCloseHandle(file);
+            }
+            if (sdfs != INVALID_HANDLE) svcCloseHandle(sdfs);
+        }
+        if (fsp != INVALID_HANDLE) svcCloseHandle(fsp);
+    }
+    detail::g_lock.clear(std::memory_order_release);
+    return ok;
+}
+
 static inline bool ReadFile(const char* path, void* outBuf, size_t maxBytes, size_t* outSize) {
     if (outSize) *outSize = 0;
     while (detail::g_lock.test_and_set(std::memory_order_acquire)) {}
