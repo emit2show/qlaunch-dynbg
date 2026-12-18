@@ -280,7 +280,7 @@ void* ExtractWritable1280x720Dxt1(void* bgPane) {
     return nullptr;
 }
 
-void ApplyVariantToWrapper(void* wrapperPtr, const char* suffix) {
+void ApplyVariantToWrapper(void* wrapperPtr, const char* paneName, const char* suffix) {
     if (g_lastTid == 0 || reinterpret_cast<uintptr_t>(wrapperPtr) < 0x10000000ull) return;
     void* layoutPtr = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(wrapperPtr) + 0xA0);
     if (reinterpret_cast<uintptr_t>(layoutPtr) < 0x10000000ull) return;
@@ -289,7 +289,8 @@ void ApplyVariantToWrapper(void* wrapperPtr, const char* suffix) {
 
     const uintptr_t base = exl::util::modules::GetTargetStart();
     auto findPane = reinterpret_cast<FindPaneFn>(base + kOffFindPaneByName);
-    void* bgPane = findPane(rootPane, "exelixBG");
+    void* bgPane = findPane(rootPane, paneName);
+    if (!bgPane) bgPane = findPane(rootPane, "exelixBG");
     if (!bgPane) return;
 
     void* nvnTex = ExtractWritable1280x720Dxt1(bgPane);
@@ -477,23 +478,23 @@ HOOK_DEFINE_INLINE(HookFramePresent) {
     }
 };
 
-// Hook 4: EntMain.bflyt built (Lockscreen) — safe inline hook, 20% blur + Switch logo!
+// Hook 4: EntMain.bflyt built (Lockscreen) — NXThemes pane is "exelixLK", 20% blur + Switch logo!
 HOOK_DEFINE_INLINE(HookEntMainBuild) {
     static void Callback(exl::hook::InlineCtx* ctx) {
         const uintptr_t obj = static_cast<uintptr_t>(ctx->X[19]);
         if (obj < 0x10000000ull) return;
         void* wrapper = *reinterpret_cast<void**>(obj + 0x1A20);
-        ApplyVariantToWrapper(wrapper, "_lock");
+        ApplyVariantToWrapper(wrapper, "exelixLK", "_lock");
     }
 };
 
-// Hook 5: Set BaseBg.bflyt built (Settings) — safe inline hook, 50% blur!
+// Hook 5: Set BaseBg.bflyt built (Settings) — NXThemes pane is "exelixSET", 50% blur!
 HOOK_DEFINE_INLINE(HookSetBgBuild) {
     static void Callback(exl::hook::InlineCtx* ctx) {
         const uintptr_t obj = static_cast<uintptr_t>(ctx->X[19]);
         if (obj < 0x10000000ull) return;
         void* wrapper = *reinterpret_cast<void**>(obj + 0xB50);
-        ApplyVariantToWrapper(wrapper, "_blur");
+        ApplyVariantToWrapper(wrapper, "exelixSET", "_blur");
     }
 };
 

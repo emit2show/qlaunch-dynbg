@@ -305,37 +305,37 @@ def make_common_layout_json() -> bytes:
 # 2. LOCKSCREEN (Entrance.szs — clean, NO News, centered Nintendo Switch logo)
 # ============================================================================
 def make_lockscreen_layout_json() -> bytes:
-    hidden = {
-        "Visible": False,
-        "Position": {"X": 0.0, "Y": -2000.0, "Z": 0.0},
-        "Scale": {"X": 0.0, "Y": 0.0},
-    }
+    """Clean Lockscreen (Entrance.szs) matching official Clear Lockscreen (zero bflan conflicts!):
+    - Leaves P_BgL/P_BgR untouched so NXThemes' exelixLK fills 100% of the screen cleanly
+    - Hides Nintendo News (N_CntL) and right-side dim masks (P_LocBgRMask / P_LockBgR)
+    - Keeps N_CntR & L_Hud in stock coordinates so top-right clock/battery never shifts
+    - Offsets lock/resume children by X=-180 so they sit perfectly centered horizontally!
+    """
     layout = {
         "PatchName": "CardsNX Clean Lockscreen",
         "AuthorName": "emit2show",
         "TargetName": "Entrance.szs",
-        "ID": "cardsnx_lock_v1",
+        "ID": "cardsnx_lock_v2",
         "TargetFirmware": 2000,
         "Files": [
             {
                 "FileName": "blyt/EntMain.bflyt",
                 "Patches": [
-                    # Hide split gray backgrounds so our 20%-blurred dynamic wallpaper fills 100% of screen!
-                    {"PaneName": "P_BgL",        "Visible": False},
-                    {"PaneName": "P_BgR",        "Visible": False},
+                    # Hide right-side tint masks so full 1280x720 exelixLK shows cleanly
                     {"PaneName": "P_LocBgRMask", "Visible": False},
                     {"PaneName": "P_LockBgR",    "Visible": False},
 
-                    # Hide ALL Nintendo News panels on the left!
-                    {"PaneName": "N_CntL", **hidden},
-                    {"PaneName": "N_News", **hidden},
+                    # Hide ALL Nintendo News on the left cleanly without touching N_CntR
+                    {"PaneName": "N_CntL", "Visible": False, "Scale": {"X": 0.0, "Y": 0.0}},
 
-                    # Center the lock / resume UI and keep HUD in top-right
-                    {"PaneName": "N_CntR",            "Position": {"X": 0.0, "Y": 0.0, "Z": 0.0}},
-                    {"PaneName": "N_AlarmCtrlCntHud", "Position": {"X": 0.0, "Y": 0.0, "Z": 0.0}},
-                    {"PaneName": "N_Lock",            "Position": {"X": 0.0, "Y": 0.0, "Z": 0.0}},
-                    {"PaneName": "L_Lock",            "Position": {"X": 0.0, "Y": -272.0, "Z": 0.0}},
-                    {"PaneName": "L_Hud",             "Position": {"X": 584.0, "Y": 304.0, "Z": 0.0}},
+                    # Center lock/resume buttons horizontally (cancels stock N_CntR / N_Lock X=+180)
+                    {"PaneName": "L_BtnGame",             "Position": {"X": -180.0, "Y":   36.0, "Z": 0.0}},
+                    {"PaneName": "L_BtnHome",             "Position": {"X": -180.0, "Y":    0.0, "Z": 0.0}},
+                    {"PaneName": "L_BtnResume",           "Position": {"X": -180.0, "Y":    0.0, "Z": 0.0}},
+                    {"PaneName": "L_BtnSystemApplet",     "Position": {"X": -180.0, "Y":    0.0, "Z": 0.0}},
+                    {"PaneName": "L_BtnSystemAppletLock", "Position": {"X": -180.0, "Y":    0.0, "Z": 0.0}},
+                    {"PaneName": "L_Lock",                "Position": {"X": -180.0, "Y": -275.0, "Z": 0.0}},
+                    {"PaneName": "N_CntHud",              "Position": {"X":    0.0, "Y":    0.0, "Z": 0.0}},
                 ],
             },
             {
