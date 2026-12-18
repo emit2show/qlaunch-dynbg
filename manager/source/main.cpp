@@ -94,7 +94,7 @@ static std::vector<std::string> ListImportImages() {
     DIR* dir = opendir(kImportDir);
     if (!dir) return files;
     while (struct dirent* ent = readdir(dir)) {
-        if (!ent->d_name || ent->d_name[0] == '.') continue;
+        if (ent->d_name[0] == '\0' || ent->d_name[0] == '.') continue;
         std::string name = ent->d_name;
         if (HasImageExt(name)) files.push_back(name);
     }
@@ -164,6 +164,8 @@ struct CachedGlyph {
     int advance = 0;
     std::vector<uint8_t> bmp;
 };
+
+static const stbtt_fontinfo* g_sharedFont = nullptr;
 
 class Canvas {
 public:
@@ -879,8 +881,6 @@ static void RenderFramedRgb1280x720(
         }
     }
 }
-
-static const stbtt_fontinfo* g_sharedFont = nullptr;
 
 static inline float SdAsymRoundedBox(float px, float py, float cx, float cy, float hw, float hh, float rLeft, float rRight) {
     float r = (px < cx) ? rLeft : rRight;
