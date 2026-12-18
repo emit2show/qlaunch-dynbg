@@ -8,6 +8,7 @@ namespace {
 
 // Verified offsets for qlaunch 23.0.0-4.176 / 23.0.1 (Build ID 4fb7d6f3b4bd12bd3b1ad37c75c3c2f89173171f)
 constexpr ptrdiff_t kOffRtldModuleTypeCheck = 0x0000088C; // CMP W8, #3 (X2=meminfo.addr, W8=meminfo.type)
+constexpr ptrdiff_t kOffMemPoolSetFlags     = 0x001433F8; // LDR X9, [X9] right before BLR nvnMemoryPoolBuilderSetFlags(X0, W1)
 constexpr ptrdiff_t kOffRdtBaseAfterBuild   = 0x005DB808; // LDR X0, [X19, #0x18] (X19=RdtBase nn::ui2d::Layout*)
 constexpr ptrdiff_t kOffBindIconWithItem    = 0x005E6C78; // MOV X0, X19 (X19=RdtBtnIconGame*, *(u64*)X20=appId)
 constexpr ptrdiff_t kOffPerFrameIconTick    = 0x005E6CC0; // runs ONLY while Home Menu is actively rendering
@@ -208,6 +209,18 @@ HOOK_DEFINE_INLINE(HookSkipSelfInQlaunchRtld) {
     }
 };
 
+// Hook 0b: Allow CPU writes to non-compressible static BNTX texture pools (CPU_NO_ACCESS -> CPU_UNCACHED)
+// NVNmemoryPoolFlags: CPU_NO_ACCESS=0x01, CPU_UNCACHED=0x02, GPU_UNCACHED=0x10, GPU_CACHED=0x20
+// Never touch COMPRESSIBLE (0x80), SHADER_CODE (0x40), PHYSICAL (0x100), VIRTUAL (0x200).
+HOOK_DEFINE_INLINE(HookMemoryPoolFlags) {
+    static void Callback(exl::hook::InlineCtx* ctx) {
+        const u32 flags = ctx->W[1];
+        if (flags == 0x21u || flags == 0x11u) {
+            ctx->W[1] = (flags & ~0x01u) | 0x02u;
+        }
+    }
+};
+
 // Hook 1: RdtBase.bflyt built — capture NXThemes' "exelixBG" (or fallback "P_Bg_00") 1280x720 DXT1 NVNtexture*
 HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
     static void Callback(exl::hook::InlineCtx* ctx) {
@@ -258,8 +271,14 @@ HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
         const int h   = getH   ? getH(nvnTex)   : 0;
         const int fmt = getFmt ? getFmt(nvnTex) : 0;
 
-        const bool ok = (w == kDxtW && h == kDxtH && IsDxt1Fmt(fmt));
-        dynbg::sd::LogLine("[DYNBG] pane=%s nvnTex=%p %dx%d fmt=0x%X ok=%d", foundName, nvnTex, w, h, fmt, ok ? 1 : 0);
+        // Verify the backing NVNmemoryPool has a valid CPU mapping (pool = tex+0x10, cpuMap = pool+0x30)
+        void* pool   = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(nvnTex) + 0x10);
+        u32   pflags = pool ? *reinterpret_cast<u32*>(reinterpret_cast<uintptr_t>(pool) + 0x00) : 0;
+        void* cpuMap = pool ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pool) + 0x30) : nullptr;
+
+        const bool ok = (w == kDxtW && h == kDxtH && IsDxt1Fmt(fmt) && cpuMap != nullptr);
+        dynbg::sd::LogLine("[DYNBG] pane=%s nvnTex=%p %dx%d fmt=0x%X pool=%p pflags=0x%X map=%p ok=%d",
+                           foundName, nvnTex, w, h, fmt, pool, pflags, cpuMap, ok ? 1 : 0);
 
         if (ok) {
             g_bgW = w;
@@ -340,6 +359,7 @@ extern "C" void exl_main(void* x0, void* x1) {
     exl::hook::Initialize();
 
     HookSkipSelfInQlaunchRtld::InstallAtOffset(kOffRtldModuleTypeCheck);
+    HookMemoryPoolFlags::InstallAtOffset(kOffMemPoolSetFlags);
     HookRdtBaseBuild::InstallAtOffset(kOffRdtBaseAfterBuild);
     HookBindIconWithItem::InstallAtOffset(kOffBindIconWithItem);
     HookFocusScroll::InstallAtOffset(kOffSeGameIconScroll);
