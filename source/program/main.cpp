@@ -11,7 +11,7 @@ constexpr ptrdiff_t kOffRtldModuleTypeCheck = 0x0000088C; // CMP W8, #3 (X2=memi
 constexpr ptrdiff_t kOffMemPoolSetFlags     = 0x001433F8; // LDR X9, [X9] right before BLR nvnMemoryPoolBuilderSetFlags(X0, W1)
 constexpr ptrdiff_t kOffRdtBaseAfterBuild   = 0x005DB808; // LDR X0, [X19, #0x18] (X19=RdtBase nn::ui2d::Layout*)
 constexpr ptrdiff_t kOffBindIconWithItem    = 0x005E6C78; // MOV X0, X19 (X19=RdtBtnIconGame*, *(u64*)X20=appId)
-constexpr ptrdiff_t kOffSeGameIconScroll    = 0x005F23FC; // CMP W1, #12 (W1=focused icon slot 0..11)
+constexpr ptrdiff_t kOffSetFocusedControl   = 0x00B55070; // FocusManager::SetFocusedControl(X0=mgr, X1=newFocusedControl)
 constexpr ptrdiff_t kOffFindPaneByName      = 0x00BE4B70; // nn::ui2d::Pane::FindPaneByName(rootPane, name)
 constexpr ptrdiff_t kOffPictureGetMaterial  = 0x001CDC70; // nn::ui2d::Picture::GetMaterial(pic)
 
@@ -86,7 +86,8 @@ struct TileEntry {
 constexpr int kMaxTiles = 16;
 TileEntry g_tiles[kMaxTiles]{};
 uintptr_t g_baseTile = 0;
-s32 g_lastFocusedSlot = -1;
+uintptr_t g_lastFocusedTile = 0;
+int g_focusLogCount = 0;
 
 static inline uint16_t PackRgb565(int r, int g, int b) {
     return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | ((b & 0xF8) >> 3));
@@ -194,11 +195,10 @@ void RecordTile(uintptr_t tile, u64 appId) {
     }
 }
 
-u64 LookupSlot(s32 slot) {
-    if (slot < 0 || slot >= 12 || g_baseTile == 0) return 0;
-    const uintptr_t expected = g_baseTile + static_cast<uintptr_t>(slot) * 0x9F0u;
+u64 LookupTile(uintptr_t tile) {
+    if (tile == 0) return 0;
     for (int i = 0; i < kMaxTiles; ++i) {
-        if (g_tiles[i].tile == expected)
+        if (g_tiles[i].tile == tile)
             return g_tiles[i].appId;
     }
     return 0;
@@ -295,8 +295,8 @@ HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
             g_bgTex = nvnTex;
             g_loadedTid = 0;
             g_showingCustom = false;
-            const s32 initSlot = (g_lastFocusedSlot >= 0) ? g_lastFocusedSlot : 0;
-            const u64 initTid = LookupSlot(initSlot);
+            const uintptr_t initTile = (g_lastFocusedTile != 0) ? g_lastFocusedTile : g_baseTile;
+            const u64 initTid = LookupTile(initTile);
             if (initTid != 0) ApplyBackgroundForTid(initTid);
         } else {
             g_bgTex = nullptr;
@@ -314,25 +314,41 @@ HOOK_DEFINE_INLINE(HookBindIconWithItem) {
         const u64 appId = *reinterpret_cast<const u64*>(item);
         RecordTile(tile, appId);
 
-        const s32 activeSlot = (g_lastFocusedSlot >= 0) ? g_lastFocusedSlot : 0;
-        if (g_baseTile != 0 && tile == g_baseTile + static_cast<uintptr_t>(activeSlot) * 0x9F0u && appId != 0) {
+        const uintptr_t activeTile = (g_lastFocusedTile != 0) ? g_lastFocusedTile : g_baseTile;
+        if (tile == activeTile && appId != 0) {
             ApplyBackgroundForTid(appId);
         }
     }
 };
 
-// Hook 3: SeGameIconScroll — fires on left/right navigation with focused slot in W1 (0..11)
-// Swap immediately (~3 ms) so background is always 100% locked to the currently focused card!
-HOOK_DEFINE_INLINE(HookFocusScroll) {
+// Hook 3: FocusManager::SetFocusedControl(X0=mgr, X1=newFocusedControl)
+// Fires on EVERY real focus change (left, right, touch, no scroll or with scroll, returning from game!)
+HOOK_DEFINE_INLINE(HookSetFocusedControl) {
     static void Callback(exl::hook::InlineCtx* ctx) {
-        const s32 slot = static_cast<s32>(ctx->W[1]);
-        if (slot < 0 || slot >= 12) return;
-        if (slot != g_lastFocusedSlot) {
-            g_lastFocusedSlot = slot;
-            const u64 appId = LookupSlot(slot);
-            if (appId != 0) {
-                ApplyBackgroundForTid(appId);
+        const uintptr_t btn = static_cast<uintptr_t>(ctx->X[1]);
+        if (btn == 0) return;
+
+        for (int i = 0; i < kMaxTiles; ++i) {
+            const uintptr_t tile = g_tiles[i].tile;
+            if (tile == 0 || g_tiles[i].appId == 0) continue;
+
+            const uintptr_t subPtr = *reinterpret_cast<const uintptr_t*>(tile + 0x7C0);
+            if ((btn >= tile && btn < tile + 0x9F0u) || (subPtr != 0 && btn == subPtr)) {
+                g_lastFocusedTile = tile;
+                if (g_focusLogCount < 4) {
+                    ++g_focusLogCount;
+                    dynbg::sd::LogLine("[DYNBG] FOCUS match i=%d off=0x%lX tid=%016llX",
+                        i, static_cast<unsigned long>(btn - tile),
+                        static_cast<unsigned long long>(g_tiles[i].appId));
+                }
+                ApplyBackgroundForTid(g_tiles[i].appId);
+                return;
             }
+        }
+        if (g_focusLogCount < 4 && g_baseTile != 0) {
+            ++g_focusLogCount;
+            dynbg::sd::LogLine("[DYNBG] FOCUS other btn=%p baseTile=%p",
+                reinterpret_cast<void*>(btn), reinterpret_cast<void*>(g_baseTile));
         }
     }
 };
@@ -346,7 +362,7 @@ extern "C" void exl_main(void* x0, void* x1) {
     HookMemoryPoolFlags::InstallAtOffset(kOffMemPoolSetFlags);
     HookRdtBaseBuild::InstallAtOffset(kOffRdtBaseAfterBuild);
     HookBindIconWithItem::InstallAtOffset(kOffBindIconWithItem);
-    HookFocusScroll::InstallAtOffset(kOffSeGameIconScroll);
+    HookSetFocusedControl::InstallAtOffset(kOffSetFocusedControl);
 
     exl::hook::CallTargetEntrypoint(x0, x1);
 }
