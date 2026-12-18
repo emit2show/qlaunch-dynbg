@@ -87,7 +87,6 @@ constexpr int kMaxTiles = 16;
 TileEntry g_tiles[kMaxTiles]{};
 uintptr_t g_baseTile = 0;
 uintptr_t g_lastFocusedTile = 0;
-int g_focusLogCount = 0;
 
 static inline uint16_t PackRgb565(int r, int g, int b) {
     return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | ((b & 0xF8) >> 3));
@@ -322,6 +321,7 @@ HOOK_DEFINE_INLINE(HookBindIconWithItem) {
 };
 
 // Hook 3: FocusManager::SetFocusedControl(X0=mgr, X1=newFocusedControl)
+// Verified at 0x5E833C: LDR X20, [tile, #0x430] -> passed as X1 to 0xB55070!
 // Fires on EVERY real focus change (left, right, touch, no scroll or with scroll, returning from game!)
 HOOK_DEFINE_INLINE(HookSetFocusedControl) {
     static void Callback(exl::hook::InlineCtx* ctx) {
@@ -332,23 +332,12 @@ HOOK_DEFINE_INLINE(HookSetFocusedControl) {
             const uintptr_t tile = g_tiles[i].tile;
             if (tile == 0 || g_tiles[i].appId == 0) continue;
 
-            const uintptr_t subPtr = *reinterpret_cast<const uintptr_t*>(tile + 0x7C0);
-            if ((btn >= tile && btn < tile + 0x9F0u) || (subPtr != 0 && btn == subPtr)) {
+            const uintptr_t tileBtn = *reinterpret_cast<const uintptr_t*>(tile + 0x430);
+            if ((tileBtn != 0 && btn == tileBtn) || (btn >= tile && btn < tile + 0x9F0u)) {
                 g_lastFocusedTile = tile;
-                if (g_focusLogCount < 4) {
-                    ++g_focusLogCount;
-                    dynbg::sd::LogLine("[DYNBG] FOCUS match i=%d off=0x%lX tid=%016llX",
-                        i, static_cast<unsigned long>(btn - tile),
-                        static_cast<unsigned long long>(g_tiles[i].appId));
-                }
                 ApplyBackgroundForTid(g_tiles[i].appId);
                 return;
             }
-        }
-        if (g_focusLogCount < 4 && g_baseTile != 0) {
-            ++g_focusLogCount;
-            dynbg::sd::LogLine("[DYNBG] FOCUS other btn=%p baseTile=%p",
-                reinterpret_cast<void*>(btn), reinterpret_cast<void*>(g_baseTile));
         }
     }
 };
