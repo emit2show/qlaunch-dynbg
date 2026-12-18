@@ -238,10 +238,17 @@ HOOK_DEFINE_INLINE(HookRdtBaseBuild) {
             return;
         }
 
-        void** vtbl = *reinterpret_cast<void***>(texInfo);
-        auto getTex = reinterpret_cast<TexInfoGetTexFn>(vtbl[7]);
-        void* nvnTex = getTex ? getTex(texInfo) : nullptr;
-        if (!nvnTex) return;
+        // Verified directly from qlaunch 23.0.1 disassembly:
+        //   0xB4B910: resTex = *(void**)(texInfo + 0x10)   (nn::gfx::ResTextureData*)
+        //   0xB4B918: gfxTex = *(void**)(resTex  + 0x80)   (nn::gfx::Texture* ; +0x88 was TextureView!)
+        //   0x144924: nvnTex = *(void**)(gfxTex  + 0x08)   (NVNtexture*)
+        void* resTex = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(texInfo) + 0x10);
+        void* gfxTex = resTex ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(resTex) + 0x80) : nullptr;
+        void* nvnTex = gfxTex ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(gfxTex) + 0x08) : nullptr;
+        if (!nvnTex) {
+            dynbg::sd::LogLine("[DYNBG] pane=%s resTex=%p gfxTex=%p nvnTex=null", foundName, resTex, gfxTex);
+            return;
+        }
 
         auto getW   = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetWidth);
         auto getH   = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetHeight);
