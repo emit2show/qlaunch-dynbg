@@ -10,8 +10,6 @@ namespace {
 constexpr ptrdiff_t kOffRtldModuleTypeCheck = 0x0000088C; // CMP W8, #3 (X2=meminfo.addr, W8=meminfo.type)
 constexpr ptrdiff_t kOffMemPoolSetFlags     = 0x001433F8; // LDR X9, [X9] right before BLR nvnMemoryPoolBuilderSetFlags(X0, W1)
 constexpr ptrdiff_t kOffRdtBaseAfterBuild   = 0x005DB808; // LDR X0, [X19, #0x18] (X19=RdtBase nn::ui2d::Layout*)
-constexpr ptrdiff_t kOffEntMainAfterBuild   = 0x0050AC54; // LDR X2, [X19, #0x1A20] (EntMain wrapperPtr right after BL 0xBE3A00)
-constexpr ptrdiff_t kOffSetBgAfterBuild     = 0x0060BB5C; // LDR X0, [X19, #0xB50]  (Set BaseBg wrapperPtr right after BL 0xBE3A00)
 constexpr ptrdiff_t kOffOnTileFocused       = 0x005E19B0; // STR X8, [X0, #0xA0] (X23=focused RdtBtnIconGame*, X8=focused appId!)
 constexpr ptrdiff_t kOffBindIconWithItem    = 0x005E6C78; // MOV X0, X19 (X19=RdtBtnIconGame*, *(u64*)X20=appId)
 constexpr ptrdiff_t kOffFindPaneByName      = 0x00BE4B70; // nn::ui2d::Pane::FindPaneByName(rootPane, name)
@@ -183,61 +181,6 @@ void ApplyBackgroundForTid(u64 tid) {
     }
 }
 
-void* ExtractWritable1280x720Dxt1(void* bgPane) {
-    if (!bgPane) return nullptr;
-    const uintptr_t base = exl::util::modules::GetTargetStart();
-    auto getMat = reinterpret_cast<GetMaterialFn>(base + kOffPictureGetMaterial);
-    void* mat = getMat(bgPane);
-    void* texMaps = mat ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mat) + 0x18) : nullptr;
-    void* texInfo = texMaps ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(texMaps) + 0x08) : nullptr;
-    if (!texInfo) return nullptr;
-
-    void* resTex = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(texInfo) + 0x10);
-    void* gfxTex = resTex ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(resTex) + 0x80) : nullptr;
-    void* nvnTex = gfxTex ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(gfxTex) + 0x08) : nullptr;
-    if (!nvnTex) return nullptr;
-
-    auto getW   = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetWidth);
-    auto getH   = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetHeight);
-    auto getFmt = ResolveNvn<NvnTexGetIntFn>(kGotNvnTextureGetFormat);
-    const int w   = getW   ? getW(nvnTex)   : 0;
-    const int h   = getH   ? getH(nvnTex)   : 0;
-    const int fmt = getFmt ? getFmt(nvnTex) : 0;
-
-    void* pool   = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(nvnTex) + 0x10);
-    void* cpuMap = pool ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pool) + 0x30) : nullptr;
-    if (w == kDxtW && h == kDxtH && IsDxt1Fmt(fmt) && cpuMap != nullptr) {
-        return nvnTex;
-    }
-    return nullptr;
-}
-
-void ApplyVariantToWrapper(void* wrapperPtr, const char* paneName, const char* suffix) {
-    if (g_lastTid == 0 || reinterpret_cast<uintptr_t>(wrapperPtr) < 0x10000000ull) return;
-    void* layoutPtr = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(wrapperPtr) + 0xA0);
-    if (reinterpret_cast<uintptr_t>(layoutPtr) < 0x10000000ull) return;
-    void* rootPane = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(layoutPtr) + 0x18);
-    if (reinterpret_cast<uintptr_t>(rootPane) < 0x10000000ull) return;
-
-    const uintptr_t base = exl::util::modules::GetTargetStart();
-    auto findPane = reinterpret_cast<FindPaneFn>(base + kOffFindPaneByName);
-    void* bgPane = findPane(rootPane, paneName);
-    if (!bgPane) bgPane = findPane(rootPane, "exelixBG");
-    if (!bgPane) return;
-
-    void* nvnTex = ExtractWritable1280x720Dxt1(bgPane);
-    if (!nvnTex || nvnTex == g_bgTex) return;
-
-    char path[128];
-    std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX%s.dxt1",
-                  static_cast<unsigned long long>(g_lastTid), suffix);
-    if (!TryStreamFileToTex(nvnTex, path) && suffix[0] != '\0') {
-        std::snprintf(path, sizeof(path), "/config/qlaunch-dynbg/%016llX.dxt1",
-                      static_cast<unsigned long long>(g_lastTid));
-        TryStreamFileToTex(nvnTex, path);
-    }
-}
-
 void RecordTile(uintptr_t tile, u64 appId) {
     if (tile == 0 || appId == 0) return;
     if (g_baseTile == 0 || tile < g_baseTile)
@@ -397,26 +340,6 @@ HOOK_DEFINE_INLINE(HookOnTileFocused) {
     }
 };
 
-// Hook 4: EntMain.bflyt built (Lockscreen) — NXThemes pane is "exelixLK", 20% blur + Switch logo!
-HOOK_DEFINE_INLINE(HookEntMainBuild) {
-    static void Callback(exl::hook::InlineCtx* ctx) {
-        const uintptr_t obj = static_cast<uintptr_t>(ctx->X[19]);
-        if (obj < 0x10000000ull) return;
-        void* wrapper = *reinterpret_cast<void**>(obj + 0x1A20);
-        ApplyVariantToWrapper(wrapper, "exelixLK", "_lock");
-    }
-};
-
-// Hook 5: Set BaseBg.bflyt built (Settings) — NXThemes pane is "exelixSET", 50% blur!
-HOOK_DEFINE_INLINE(HookSetBgBuild) {
-    static void Callback(exl::hook::InlineCtx* ctx) {
-        const uintptr_t obj = static_cast<uintptr_t>(ctx->X[19]);
-        if (obj < 0x10000000ull) return;
-        void* wrapper = *reinterpret_cast<void**>(obj + 0xB50);
-        ApplyVariantToWrapper(wrapper, "exelixSET", "_blur");
-    }
-};
-
 } // namespace
 
 extern "C" void exl_main(void* x0, void* x1) {
@@ -425,8 +348,6 @@ extern "C" void exl_main(void* x0, void* x1) {
     HookSkipSelfInQlaunchRtld::InstallAtOffset(kOffRtldModuleTypeCheck);
     HookMemoryPoolFlags::InstallAtOffset(kOffMemPoolSetFlags);
     HookRdtBaseBuild::InstallAtOffset(kOffRdtBaseAfterBuild);
-    HookEntMainBuild::InstallAtOffset(kOffEntMainAfterBuild);
-    HookSetBgBuild::InstallAtOffset(kOffSetBgAfterBuild);
     HookBindIconWithItem::InstallAtOffset(kOffBindIconWithItem);
     HookOnTileFocused::InstallAtOffset(kOffOnTileFocused);
 
